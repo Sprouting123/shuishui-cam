@@ -1,0 +1,487 @@
+package cn.shuishui.cam;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.format.Formatter;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.widget.BaseAdapter;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.MediaController;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import android.widget.VideoView;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Private, device-local album. Only explicit exports go to a document provider. */
+public final class ClipsActivity extends Activity {
+    private static final int PAPER = 0xfff8f7f2, INK = 0xff153e38, GREEN = 0xff197564;
+    private static final int MUTED = 0xff526b65, PALE = 0xffe3eee8, RED = 0xffa03e32;
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private static final int EXPORT = 41;
+    // Keep deletion behind any pending copy, even if the Activity is recreated.
+    private static final ExecutorService DISK = Executors.newSingleThreadExecutor();
+    private final SimpleDateFormat date = new SimpleDateFormat("yyyy年M月d日  HH:mm:ss", Locale.CHINA);
+    private final ArrayList<Clip> clips = new ArrayList<>();
+    private final Rows rows = new Rows();
+    private FrameLayout root, screen;
+    private LinearLayout album;
+    private TextView status, empty, save, remove;
+    private Clip selected;
+    private File pendingExport;
+    private VideoView player;
+    private MediaController controls;
+    private int position;
+    private boolean playOnStart = true, copying;
+
+    private static final class Clip {
+        final File file;
+        final long time, bytes;
+        Clip(File file) {
+            this.file = file;
+            time = file.lastModified();
+            bytes = file.length();
+        }
+    }
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        Diag.init(getApplicationContext());
+        Diag.log("Clips", "open 0.3");
+        setTitle("水水的片段");
+        if (getActionBar() != null) getActionBar().hide();
+        getWindow().setStatusBarColor(PAPER);
+        getWindow().setNavigationBarColor(PAPER);
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(PAPER);
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return insets;
+            });
+        }
+        setContentView(root);
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::navigateBack);
+        }
+        album = column();
+        root.addView(album, MATCH, MATCH);
+        LinearLayout nav = bar();
+        nav.addView(action("‹  返回", GREEN, PALE, this::finish));
+        nav.addView(new View(this), gap());
+        nav.addView(action("刷新", GREEN, PALE, this::scan));
+        nav.addView(new View(this), dp(8), 1);
+        nav.addView(action("诊断", GREEN, PALE, this::showDiag));
+        album.addView(nav);
+        TextView title = text("水水的片段", 26, INK, true);
+        title.setPadding(0, dp(20), 0, dp(6));
+        album.addView(title);
+        status = text("", 14, MUTED, false);
+        status.setPadding(0, 0, 0, dp(16));
+        album.addView(status);
+        FrameLayout content = new FrameLayout(this);
+        album.addView(content, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        ListView list = new ListView(this);
+        list.setDivider(new ColorDrawable(Color.TRANSPARENT));
+        list.setDividerHeight(dp(9));
+        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
+        list.setAdapter(rows);
+        list.setOnItemClickListener((parent, view, index, id) -> open(rows.getItem(index)));
+        content.addView(list, MATCH, MATCH);
+        empty = text("正在读取片段…", 16, MUTED, false);
+        empty.setGravity(Gravity.CENTER);
+        empty.setLineSpacing(dp(6), 1);
+        content.addView(empty, MATCH, MATCH);
+        list.setEmptyView(empty);
+        if (state != null) {
+            pendingExport = (File) state.getSerializable("export");
+            File file = (File) state.getSerializable("selected");
+            if (file != null && file.isFile()) {
+                position = state.getInt("position");
+                playOnStart = state.getBoolean("playing", true);
+                open(new Clip(file));
+            }
+        }
+        scan();
+    }
+
+    private void scan() {
+        status.setText("正在读取片段…");
+        DISK.execute(() -> {
+            ArrayList<Clip> found = new ArrayList<>();
+            boolean ok = false;
+            try {
+                for (File dir : ClipFiles.locations(this)) {
+                    File[] files = dir.listFiles((d, name) -> name.startsWith("Shui_")
+                            && (name.endsWith(".mp4") || name.endsWith(".part")));
+                    if (files == null) continue;
+                    ok = true;
+                    for (File f : files) {
+                        if (!f.isFile() || f.length()==0) continue;
+                        if (f.getName().endsWith(".part")) {
+                            // The gallery opens after recording stops. Read orphaned,
+                            // finalized clips without ever moving an active writer's file.
+                            try { ClipFiles.inspect(f); } catch (IOException | RuntimeException e) {
+                                Diag.log("Clips", "skip part " + f.getName() + ": " + e.getMessage());
+                                continue;
+                            }
+                        }
+                        found.add(new Clip(f));
+                    }
+                }
+                found.sort((a, b) -> a.time == b.time
+                        ? b.file.getName().compareTo(a.file.getName()) : Long.compare(b.time, a.time));
+            } catch (SecurityException e) { Diag.log("Clips", "scan denied: " + e.getMessage()); }
+            Diag.log("Clips", "scan found=" + found.size() + " readable=" + ok);
+            final boolean readable = ok;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                clips.clear();
+                clips.addAll(found);
+                rows.notifyDataSetChanged();
+                status.setText(readable ? clips.size() + " 段  ·  卸载应用前，请先另存喜欢的片段" : "无法读取本机存储");
+                empty.setText(readable ? "还没有片段\n拍摄完成后，就能在这里看到水水了"
+                        : "暂时打不开相册\n请检查手机存储后点「刷新」");
+            });
+        });
+    }
+
+    private final class Rows extends BaseAdapter {
+        @Override public int getCount() { return clips.size(); }
+        @Override public Clip getItem(int i) { return clips.get(i); }
+        @Override public long getItemId(int i) { return i; }
+
+        @Override public View getView(int i, View recycled, ViewGroup parent) {
+            LinearLayout row = (LinearLayout) recycled;
+            if (row == null) {
+                row = bar();
+                row.setPadding(dp(16), dp(16), dp(16), dp(16));
+                row.setBackground(surface(Color.WHITE));
+                LinearLayout info = new LinearLayout(ClipsActivity.this);
+                info.setOrientation(LinearLayout.VERTICAL);
+                info.addView(text("", 16, INK, true));
+                TextView size = text("", 14, MUTED, false);
+                size.setPadding(0, dp(5), 0, 0);
+                info.addView(size);
+                row.addView(info, weight());
+                row.addView(text("播放  ›", 15, GREEN, true));
+            }
+            Clip clip = getItem(i);
+            LinearLayout info = (LinearLayout) row.getChildAt(0);
+            ((TextView) info.getChildAt(0)).setText(date.format(new Date(clip.time)));
+            ((TextView) info.getChildAt(1)).setText(Formatter.formatFileSize(ClipsActivity.this, clip.bytes));
+            return row;
+        }
+    }
+
+    private void open(Clip clip) {
+        selected = clip;
+        album.setVisibility(View.GONE);
+        LinearLayout page = column();
+        root.addView(page, MATCH, MATCH);
+        LinearLayout nav = bar();
+        nav.addView(action("‹  全部片段", GREEN, PALE, this::navigateBack));
+        nav.addView(new View(this), gap());
+        remove = action("删除", RED, 0xfff8e9e4, this::confirmDelete);
+        nav.addView(remove);
+        page.addView(nav);
+        TextView label = text(date.format(new Date(clip.time)) + "   ·   "
+                + Formatter.formatFileSize(this, clip.bytes), 15, INK, true);
+        label.setPadding(0, dp(14), 0, dp(14));
+        page.addView(label);
+        screen = new FrameLayout(this);
+        screen.setBackgroundColor(0xff102521);
+        page.addView(screen, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        save = action("另存为…", Color.WHITE, GREEN, this::pickDestination);
+        LinearLayout.LayoutParams button = new LinearLayout.LayoutParams(MATCH, WRAP);
+        button.topMargin = dp(16);
+        page.addView(save, button);
+        updateActions();
+        startPlayer();
+    }
+
+    private void startPlayer() {
+        if (selected == null || player != null) return;
+        screen.removeAllViews();
+        player = new VideoView(this);
+        // VideoView applies the MP4 display matrix set by MediaMuxer.setOrientationHint.
+        // Center at the measured aspect ratio, without a second manual rotation.
+        screen.addView(player, new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER));
+        controls = new MediaController(this);
+        player.setMediaController(controls);
+        player.setOnErrorListener((mp, what, extra) -> {
+            Diag.log("Clips", "player error what=" + what + " extra=" + extra + " file=" + selected.file.getName());
+            player.setVisibility(View.INVISIBLE);
+            TextView error = text("暂时无法播放这段视频\n可另存后尝试用其他播放器打开", 15, Color.WHITE, false);
+            error.setGravity(Gravity.CENTER);
+            screen.addView(error, MATCH, MATCH);
+            return true;
+        });
+        player.setOnPreparedListener(mp -> {
+            if (position > 0) player.seekTo(position);
+            if (playOnStart) player.start();
+            else controls.show(0);
+        });
+        player.setOnCompletionListener(mp -> {
+            position = 0;
+            playOnStart = false;
+            controls.show(0);
+        });
+        player.setVideoPath(selected.file.getAbsolutePath());
+    }
+
+    private void releasePlayer() {
+        if (player == null) return;
+        controls.hide();
+        player.stopPlayback();
+        screen.removeAllViews();
+        player = null;
+        controls = null;
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        startPlayer();
+    }
+
+    @Override protected void onPause() {
+        if (player != null) {
+            position = player.getCurrentPosition();
+            playOnStart = player.isPlaying();
+            player.pause();
+        }
+        super.onPause();
+    }
+
+    @Override protected void onStop() {
+        releasePlayer();
+        super.onStop();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putSerializable("export", pendingExport);
+        if (selected != null) state.putSerializable("selected", selected.file);
+        state.putInt("position", position);
+        state.putBoolean("playing", playOnStart);
+    }
+
+    @Override public void onBackPressed() { navigateBack(); }
+
+    private void navigateBack() {
+        if (selected == null) { finish(); return; }
+        releasePlayer();
+        selected = null;
+        position = 0;
+        playOnStart = true;
+        root.removeViewAt(1);
+        album.setVisibility(View.VISIBLE);
+    }
+
+    private void updateActions() {
+        if (selected == null) return;
+        save.setText(copying ? "正在另存…" : "另存为…");
+        save.setEnabled(!copying);
+        remove.setEnabled(!copying);
+        remove.setAlpha(copying ? 0.5f : 1f);
+    }
+
+    private void pickDestination() {
+        pendingExport = selected.file;
+        Intent pick = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("video/mp4")
+                .putExtra(Intent.EXTRA_TITLE, pendingExport.getName().replace(".part",".mp4"));
+        try {
+            startActivityForResult(pick, EXPORT);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            pendingExport = null;
+            note("无法打开系统文件选择器，请检查手机的文件管理应用");
+        }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != EXPORT) return;
+        File source = pendingExport;
+        pendingExport = null;
+        if (result != RESULT_OK) return;
+        Uri target = data == null ? null : data.getData();
+        if (source == null || target == null || !"content".equals(target.getScheme())) {
+            note("未能打开保存位置，请重新选择");
+            return;
+        }
+        copying = true;
+        updateActions();
+        DISK.execute(() -> {
+            boolean success = false;
+            try (FileInputStream in = new FileInputStream(source);
+                 OutputStream out = getContentResolver().openOutputStream(target, "w")) {
+                if (out == null) throw new IOException("无法创建文件");
+                byte[] buffer = new byte[65536];
+                int n;
+                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                out.flush();
+                success = true;
+            } catch (IOException | RuntimeException e) { success = false; }
+            final boolean done = success;
+            runOnUiThread(() -> {
+                copying = false;
+                if (!isFinishing() && !isDestroyed()) updateActions();
+                note(done ? "已另存到所选位置" : "另存失败，请检查可用空间或换一个保存位置");
+            });
+        });
+    }
+
+    private void confirmDelete() {
+        Clip clip = selected;
+        new AlertDialog.Builder(this).setTitle("删除这段视频？")
+                .setMessage(date.format(new Date(clip.time)) + "\n删除后无法恢复，已另存的副本会保留。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", (dialog, which) -> {
+                    navigateBack();
+                    clips.remove(clip);
+                    rows.notifyDataSetChanged();
+                    DISK.execute(() -> {
+                        boolean deleted;
+                        try { deleted = clip.file.delete(); }
+                        catch (SecurityException e) { deleted = false; }
+                        if (!deleted) runOnUiThread(() -> note("未能删除，请刷新后重试"));
+                    });
+                    scan();
+                }).show();
+    }
+
+    private void note(String message) {
+        Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
+    }
+
+    private String diagReport() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("水水碗边相机 0.3 · Android ").append(Build.VERSION.RELEASE)
+                .append(" (API ").append(Build.VERSION.SDK_INT).append(") · ")
+                .append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+        sb.append("现在 ").append(date.format(new Date())).append('\n');
+        for (File dir : ClipFiles.locations(this)) {
+            sb.append("目录 ").append(dir.getAbsolutePath()).append('\n');
+            File[] files = dir.listFiles();
+            if (files == null) {
+                sb.append(dir.exists() ? "  [无法读取]\n" : "  (未创建)\n");
+                continue;
+            }
+            int n = 0;
+            for (File f : files) {
+                if (!f.getName().startsWith("Shui_")) continue;
+                sb.append("  ").append(f.getName()).append("  ").append(f.length()).append(" 字节\n");
+                if (++n >= 30) { sb.append("  ...\n"); break; }
+            }
+            if (n == 0) sb.append("  (无片段文件)  可用 ")
+                    .append(Formatter.formatFileSize(this, dir.getUsableSpace())).append('\n');
+        }
+        sb.append("---- 日志 ----\n").append(Diag.dump());
+        return sb.toString();
+    }
+
+    private void showDiag() {
+        final String report = diagReport();
+        Diag.log("Clips", "diag viewed");
+        TextView view = text(report, 12, INK, false);
+        view.setTypeface(Typeface.MONOSPACE);
+        view.setTextSize(11);
+        view.setTextIsSelectable(true);
+        int pad = dp(12);
+        view.setPadding(pad, pad, pad, pad);
+        view.setBackgroundColor(Color.WHITE);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(view);
+        new AlertDialog.Builder(this)
+                .setTitle("诊断信息")
+                .setView(scroll)
+                .setPositiveButton("复制", (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("水水相机诊断", report));
+                    note("已复制，可粘贴到聊天里发送");
+                })
+                .setNeutralButton("清空", (d, w) -> {
+                    Diag.clear();
+                    note("诊断日志已清空");
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+    private LinearLayout.LayoutParams weight() { return new LinearLayout.LayoutParams(0, WRAP, 1); }
+    // A bare View with WRAP height expands to the full AT_MOST height inside a
+    // horizontal LinearLayout, which collapsed everything below the nav bar.
+    private LinearLayout.LayoutParams gap() { return new LinearLayout.LayoutParams(0, 1, 1); }
+    private LinearLayout column() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(14), dp(18), dp(16));
+        return box;
+    }
+    private LinearLayout bar() {
+        LinearLayout box = new LinearLayout(this);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        return box;
+    }
+    private RippleDrawable surface(int color) {
+        GradientDrawable fill = new GradientDrawable();
+        fill.setColor(color);
+        fill.setCornerRadius(dp(16));
+        return new RippleDrawable(ColorStateList.valueOf(0x25197564), fill, null);
+    }
+    private TextView text(String title, int sp, int color, boolean bold) {
+        TextView v = new TextView(this);
+        v.setText(title);
+        v.setTextColor(color);
+        v.setTextSize(sp);
+        if (bold) v.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        return v;
+    }
+    private TextView action(String title, int color, int fill, Runnable onClick) {
+        TextView v = text(title, 15, color, true);
+        v.setGravity(Gravity.CENTER);
+        v.setMinHeight(dp(48));
+        v.setPadding(dp(16), dp(8), dp(16), dp(8));
+        v.setBackground(surface(fill));
+        v.setFocusable(true);
+        v.setOnClickListener(view -> onClick.run());
+        return v;
+    }
+}

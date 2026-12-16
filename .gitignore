@@ -1,0 +1,6 @@
+.local/
+*.apk
+*.idsig
+*.zip
+__pycache__/
+.claude/

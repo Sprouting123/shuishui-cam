@@ -1,0 +1,10 @@
+<resources>
+    <style name="CamStyle" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#197564</item>
+        <item name="android:statusBarColor">#F8F7F2</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">#F8F7F2</item>
+        <item name="android:navigationBarColor">#153E38</item>
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>

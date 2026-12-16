@@ -1,0 +1,19 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="cn.shuishui.cam" android:versionCode="3" android:versionName="0.3">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-feature android:name="android.hardware.camera" android:required="true"/>
+    <application android:label="水水碗边相机" android:icon="@drawable/bowl"
+        android:theme="@style/CamStyle" android:allowBackup="false" android:supportsRtl="true"
+        android:hardwareAccelerated="false" android:usesCleartextTraffic="false">
+        <activity android:name=".MainActivity" android:screenOrientation="portrait"
+            android:exported="true" android:resizeableActivity="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".ClipsActivity" android:screenOrientation="portrait"
+            android:exported="false"/>
+    </application>
+</manifest>
