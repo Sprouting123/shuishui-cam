@@ -17,6 +17,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.*;
 import android.widget.*;
+import java.util.ArrayList;
 import java.util.Locale;
 
 public final class MainActivity extends Activity implements SurfaceHolder.Callback {
@@ -103,7 +104,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         Diag.init(getApplicationContext());
-        Diag.log("Main","open 0.3 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
+        Diag.log("Main","open 0.4 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
                 +" device="+Build.MANUFACTURER+" "+Build.MODEL+" hwAccel="
                 +((getApplicationInfo().flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED)!=0));
         LinearLayout root=new LinearLayout(this);
@@ -111,7 +112,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.setBackgroundColor(PAPER);
         root.setPadding(dp(16),dp(6),dp(16),dp(12));
         LinearLayout header=row();
-        header.addView(label("水水碗边相机  0.3",19,INK,true),flex(1));
+        header.addView(label("水水碗边相机  0.4",19,INK,true),flex(1));
         album=control("我的片段",TEAL,PALE,() -> {
             if(pipe==null) goAlbum();
             else {openAlbum=true;explicitStop=true;stop(null);}
@@ -177,8 +178,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         status.setTextColor(notice==null?INK:RED);
         numeric.setText(saved==0?"仅存本机":"本次已存 "+saved+" 段");
         detail.setText(notice!=null?notice:(lastSave==null?(continuous?
-                "从开始录到停止，单段上限 1 GB。\n无声视频，锁屏或离开本页会停止。":
-                "移动触发  ·  预录约 12 秒  ·  静止后再录 15 秒\n无声视频，保持应用在前台，锁屏将停止。"):
+                "从开始录到停止，单段上限 1 GB。\n含声音视频，锁屏或离开本页会停止。":
+                "移动触发  ·  预录约 12 秒  ·  静止后再录 15 秒\n含声音视频，保持应用在前台，锁屏将停止。"):
                 lastSave+"。点「我的片段」回放或另存。"));
     }
     private void resizePreview() {
@@ -198,16 +199,27 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         light.setText(on?"恢复亮度":"调暗屏幕");
     }
     private void goAlbum(){startActivity(new Intent(this,ClipsActivity.class));}
+    private boolean granted(String permission) {
+        return checkSelfPermission(permission)==PackageManager.PERMISSION_GRANTED;
+    }
     private void requestStart() {
-        if (checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CAMERA},1);
+        boolean camera=granted(Manifest.permission.CAMERA);
+        boolean mic=granted(Manifest.permission.RECORD_AUDIO);
+        if (!camera||!mic) {
+            ArrayList<String> ask=new ArrayList<>();
+            if(!camera)ask.add(Manifest.permission.CAMERA);
+            if(!mic)ask.add(Manifest.permission.RECORD_AUDIO);
+            requestPermissions(ask.toArray(new String[0]),1);
         } else {pending=true;tryOpen();}
     }
     @Override public void onRequestPermissionsResult(int code,String[] p,int[] results) {
         super.onRequestPermissionsResult(code,p,results);
         if(code!=1)return;
-        if(results.length==0||results[0]!=PackageManager.PERMISSION_GRANTED) {
+        if(!granted(Manifest.permission.CAMERA)) {
             notice="请在手机设置中允许本应用使用相机后重试。";idle();return;
+        }
+        if(!granted(Manifest.permission.RECORD_AUDIO)) {
+            notice="请在手机设置中允许本应用使用麦克风，才能录制带声音的视频。";idle();return;
         }
         pending=true;tryOpen();
     }
@@ -340,7 +352,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 info=saved==0?"若尚未触发，手动停止会保留最近约 12 秒。":"点「保存并回放」查看已存视频。";
             }
         }
-        display(detail,videoWidth+" × "+videoHeight+"  ·  无声  ·  请保持前台运行\n"+info);
+        display(detail,videoWidth+" × "+videoHeight+"  ·  有声  ·  请保持前台运行\n"+info);
     }
     @Override public void surfaceCreated(SurfaceHolder h){tryOpen();}
     @Override public void surfaceChanged(SurfaceHolder h,int format,int w,int height){connectWhenReady();}

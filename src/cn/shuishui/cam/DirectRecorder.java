@@ -30,11 +30,16 @@ final class DirectRecorder {
         try {
             temp = ClipFiles.create(context);
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+            r.setAudioSource(MediaRecorder.AudioSource.MIC);
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
             r.setVideoEncodingBitRate(Math.max(1_500_000, Math.min(6_000_000, width * height * fps / 6)));
             r.setVideoSize(width, height);
             r.setVideoFrameRate(fps);
             r.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            r.setAudioChannels(1);
+            r.setAudioSamplingRate(44100);
+            r.setAudioEncodingBitRate(128000);
             r.setOrientationHint(rotation);
             long headroom = temp.getParentFile().getUsableSpace() - (64L << 20);
             if (headroom < (16L << 20)) throw new IOException("剩余存储空间不足");
@@ -55,7 +60,8 @@ final class DirectRecorder {
             });
             r.prepare();
             input = r.getSurface();
-            Diag.log(TAG, "prepared " + width + "x" + height + "@" + fps + " rot=" + rotation + " file=" + temp.getName());
+            Diag.log(TAG, "prepared " + width + "x" + height + "@" + fps + " rot=" + rotation
+                    + " audio=aac/44100/mono/128k file=" + temp.getName());
             return input;
         } catch (Exception e) {
             Diag.log(TAG, "prepare failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());

@@ -76,7 +76,7 @@ public final class ClipsActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         Diag.init(getApplicationContext());
-        Diag.log("Clips", "open 0.3");
+        Diag.log("Clips", "open 0.4");
         setTitle("水水的片段");
         if (getActionBar() != null) getActionBar().hide();
         getWindow().setStatusBarColor(PAPER);
@@ -392,7 +392,7 @@ public final class ClipsActivity extends Activity {
 
     private String diagReport() {
         StringBuilder sb = new StringBuilder();
-        sb.append("水水碗边相机 0.3 · Android ").append(Build.VERSION.RELEASE)
+        sb.append("水水碗边相机 0.4 · Android ").append(Build.VERSION.RELEASE)
                 .append(" (API ").append(Build.VERSION.SDK_INT).append(") · ")
                 .append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         sb.append("现在 ").append(date.format(new Date())).append('\n');

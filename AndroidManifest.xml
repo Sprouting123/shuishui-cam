@@ -1,8 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="cn.shuishui.cam" android:versionCode="3" android:versionName="0.3">
+    package="cn.shuishui.cam" android:versionCode="4" android:versionName="0.4">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-feature android:name="android.hardware.camera" android:required="true"/>
+    <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <application android:label="水水碗边相机" android:icon="@drawable/bowl"
         android:theme="@style/CamStyle" android:allowBackup="false" android:supportsRtl="true"
         android:hardwareAccelerated="false" android:usesCleartextTraffic="false">

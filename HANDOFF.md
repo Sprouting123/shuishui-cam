@@ -1,13 +1,22 @@
 # 水水碗边相机 · Claude Code 交接
 
-截至 2026-12-16 23:35，当前版本为 0.3（versionCode 3），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存、回放、另存到 Download 均成功。修复了两处问题（见下）。下一步是在真实水碗场景中试拍和调参。
+截至 2026-12-17 23:05，当前版本为 0.4（versionCode 4），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存（均带 AAC 声音）、回放、另存到 Download 均成功。修复了两处问题（见下）并新增了录音功能。下一步是在真实水碗场景中试拍和调参。
 
 ## 用户与设备
 
 - 用户想做不露脸的抖音账号，记录灰白美短「水水」喝水、叼纸巾到水碗里放下就走的过程。手机固定竖拍，必须拍全进场、放下、离开。用手模拟试拍，不要放头绳等小物件诱导猫。
 - 设备为 Redmi K20 Pro（代号 raphael），Android 9（API 28），MIUI V10。电脑 Windows，同一家庭局域网。项目目录即本仓库根目录。
 - **用户铁律（已存入持久记忆）**：adb 只用于调试 `cn.shuishui.cam` 应用本身（界面、截图、logcat、本应用自己的片段/诊断文件），不得查看、修改、导出或删除手机里的其他任何数据，不改系统设置。查询文件时只查应用自己的路径（如 `/sdcard/Android/data/cn.shuishui.cam/files/Movies/`、应用导出的 `/sdcard/Download/Shui_*`）。
-- 纯 Java 8、原生 Android API，minSdk 26、targetSdk 35，无 Gradle。包名 `cn.shuishui.cam`。仅申请相机权限，无声、无网络、前台运行，锁屏或离开会停止。没有猫或纸巾识别。
+- 纯 Java 8、原生 Android API，minSdk 26、targetSdk 35，无 Gradle。包名 `cn.shuishui.cam`。申请相机与麦克风权限，带环境声音、无网络、前台运行，锁屏或离开会停止。没有猫或纸巾识别。
+
+## 0.4 新增：录制声音（已真机验证）
+
+- 权限：AndroidManifest 增加 `RECORD_AUDIO`（及 `microphone` required=false 特性）；MainActivity 开始拍摄时同时检查/请求相机与麦克风权限，任一拒绝则提示并不启动。
+- 连续录像（DirectRecorder）：MediaRecorder 增加 `AudioSource.MIC` + AAC 编码（单声道 44.1 kHz 128 kbps）。
+- 移动值守（ClipRecorder，新增 `AacCapture.java`）：独立线程用 AudioRecord(MIC, 44100 Hz, mono, PCM16) 采集 PCM，喂给 MediaCodec AAC-LC 编码器；编码后的 AAC 帧进音频环形缓存（约预录时长 + 2 秒），触发时与视频一起写入同一 MediaMuxer 的第二音轨（从视频起始关键帧起），静音/失败自动退回无声视频。`checks` 下有 `AacCapture` 无操作桩，离线回归只覆盖视频路径。
+- 时间戳对齐（关键坑）：该机 Camera2 视频 PTS 与 `elapsedRealtimeNanos` 不同源（实测视频首帧 PTS 41508091543 µs ≈ 11.5 h，elapsedRealtime 216818605898 µs ≈ 60.2 h，相差约 48.7 h，即休眠时间）。ClipRecorder 在收到第一帧视频时计算 `audioShiftUs = videoPts - elapsedRealtimeNanos/1000`，写音频时 `pts = (audioPts + audioShiftUs) - originUs`。修改前音轨被写成 2.4 天时长并导致 MPEG4Writer 超时警告；修改后正常。
+- 真机验证（2026-12-17）：移动值守片段 7.34 MB，视频 12.353 s / 371 帧 + 音轨 12.547 s / 540 帧（mp4a 1ch 44100，起始偏移 8 ms，AAC 数据 200525 字节≈128 kbps，非静音）；连续录像片段 4.46 MB，视频 6.897 s + 音轨 6.860 s（mp4a 1ch 44100）。应用内回放带声音正常无报错；首次开始拍摄弹出「允许录制音频吗」系统权限框，允许后正常。
+- 备注：MPEG4Writer 在保存时可能打印 “Timed-out waiting for video track to reach final audio timestamp” 警告（音频比视频长约 0.2 秒），不影响播放，仅让保存多等约 0.8 秒。
 
 ## 0.3 根因与修复（均已真机验证）
 
@@ -43,7 +52,7 @@
 
 ## 代码与构建
 
-- `src/cn/shuishui/cam/`：MainActivity 管界面和生命周期，CameraPipe 管 Camera2 双输出和预览采样，Motion 与 Trigger 管移动检测和时序，ClipRecorder 与 Avc 管预录，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存和诊断页，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段。
+- `src/cn/shuishui/cam/`：MainActivity 管界面和生命周期，CameraPipe 管 Camera2 双输出和预览采样，Motion 与 Trigger 管移动检测和时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存和诊断页，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段。
 - 使用 Windows PowerShell 5.1 即可（本机 PATH 里没有 pwsh 7）。JDK 17、Android 35 平台与构建工具在 `$env:TEMP\ShuishuiCam-Build-v1`。
 
 ```powershell
@@ -54,7 +63,7 @@ python -B -X utf8 './updates/test_update.py'
 ```
 
 - **保留 `.local/shuishui-test.p12`。** build.ps1 找不到密钥时会自动生成新密钥。不要卸载原应用或清除数据。签名证书 SHA-256 为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。不要分享 .local 文件夹或打进源码包。
-- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName 和 MainActivity 中写死的标题（0.3）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.3 最终版快照，不会随构建自动刷新。根目录另有 README.md 和「摆位与试拍.html」。
+- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.4）以及 ClipsActivity 诊断页里的版本文字（0.4）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.4 最终版快照，不会随构建自动刷新。根目录另有 README.md 和「摆位与试拍.html」。
 - checks/run.ps1 同时编译 Diag.java，checks 里的 Context/MediaFormat 桩已补齐对应方法。
 
 ## 无线更新（备用）

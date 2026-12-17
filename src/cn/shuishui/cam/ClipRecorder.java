@@ -50,6 +50,17 @@ final class ClipRecorder {
     private int track;
     private long originUs, lastUs, checkSpaceAtMs;
     private final MediaCodec.BufferInfo sampleInfo = new MediaCodec.BufferInfo();
+    // Audio: encoded AAC packets from AacCapture; worker owns the ring and muxer track.
+    private AacCapture audio;
+    private volatile MediaFormat audioFormat;
+    private final ConcurrentLinkedQueue<AudioSample> audioQueue = new ConcurrentLinkedQueue<>();
+    private final ArrayDeque<AudioSample> audioRing = new ArrayDeque<>();
+    private long audioRingBytes, lastAudioUs = -1;
+    private int audioTrack = -1, audioFrames, audioSaved;
+    // Video and audio encoders do not share a time base on every phone (camera timestamps may
+    // use CLOCK_MONOTONIC while AudioRecord uses elapsedRealtime). Measured once from the first
+    // video frame so audio timestamps land in the same clock as the muxer's video track.
+    private long audioShiftUs;
 
     ClipRecorder(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -78,6 +89,7 @@ final class ClipRecorder {
             codec.start();
             Diag.log(TAG, "start " + width + "x" + height + "@" + fps + " rot=" + orientation
                     + " pre=" + preSeconds + "s ringMax=" + budget);
+            startAudio();
             worker = new Thread(new Runnable() {
                 @Override public void run() { ClipRecorder.this.run(); }
             }, "Shui-AVC");
@@ -85,9 +97,34 @@ final class ClipRecorder {
             return surface;
         } catch (Exception e) {
             Diag.log(TAG, "start failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            stopAudio();
             closed = true;
             releaseEncoder();
             throw e;
+        }
+    }
+
+    /** Audio is best effort: if the mic or AAC encoder is unavailable, clips stay silent. */
+    private void startAudio() {
+        try {
+            AacCapture cap = new AacCapture(new AacCapture.Sink() {
+                @Override public void format(MediaFormat f) { audioFormat = f; }
+                @Override public void sample(byte[] data, long ptsUs) { audioQueue.add(new AudioSample(data, ptsUs)); }
+                @Override public void failed(String message) { Diag.log(TAG, "audio stopped: " + message); }
+            });
+            cap.start();
+            audio = cap;
+        } catch (Exception e) {
+            audio = null;
+            Diag.log(TAG, "audio unavailable: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+    }
+
+    private void stopAudio() {
+        AacCapture cap = audio;
+        audio = null;
+        if (cap != null) {
+            try { cap.close(); } catch (Exception e) { Diag.log(TAG, "audio close: " + e.getMessage()); }
         }
     }
 
@@ -129,6 +166,7 @@ final class ClipRecorder {
                         requested = true;
                         append(null);
                     } else if (c == Command.STOP && requested) {
+                        drainAudio();
                         requested = false;
                         if (muxer == null) report(missing());
                         else finish(true);
@@ -140,6 +178,7 @@ final class ClipRecorder {
                         catch (IllegalStateException e) { Log.w(TAG,"EOS after camera disconnect",e); break; }
                     }
                 }
+                drainAudio();
                 if (deadline == Long.MAX_VALUE && ring.groups.isEmpty() &&
                         SystemClock.elapsedRealtime() >= nextSyncMs) {
                     nextSyncMs=SystemClock.elapsedRealtime()+1200;
@@ -173,9 +212,13 @@ final class ClipRecorder {
                             if (!config || key) {
                                 frames++;
                                 if (key) keys++;
-                                if (frames == 1) Diag.log(TAG, "first frame pts=" + info.presentationTimeUs
-                                        + " key=" + key + " size=" + info.size + " config=" + config);
-                                else if (key && keys == 1) Diag.log(TAG, "first key pts=" + info.presentationTimeUs);
+                                if (frames == 1) {
+                                    long bootUs = SystemClock.elapsedRealtimeNanos() / 1000;
+                                    audioShiftUs = info.presentationTimeUs - bootUs;
+                                    Diag.log(TAG, "first frame pts=" + info.presentationTimeUs + " bootUs=" + bootUs
+                                            + " audioShiftUs=" + audioShiftUs + " key=" + key
+                                            + " size=" + info.size + " config=" + config);
+                                } else if (key && keys == 1) Diag.log(TAG, "first key pts=" + info.presentationTimeUs);
                                 s = new Sample(bytes, info.presentationTimeUs, key);
                             }
                         }
@@ -198,14 +241,19 @@ final class ClipRecorder {
             report("编码器中断（"+e.getClass().getSimpleName()+"），请试连续录像");
         } finally {
             synchronized (this) { closed = true; }
+            stopAudio();
+            drainAudio();
             if (requested && muxer==null && !errorReported) {
                 append(null);
                 if(muxer==null && !errorReported) report(missing());
             }
             finish(true);
-            Diag.log(TAG, "worker end frames=" + frames + " keys=" + keys + " requested=" + requested
+            Diag.log(TAG, "worker end frames=" + frames + " keys=" + keys + " audio=" + audioFrames
+                    + " audioSaved=" + audioSaved + " requested=" + requested
                     + " saved=" + savedCount + " error=" + errorReported);
             ring.clear();
+            audioRing.clear();
+            audioRingBytes = 0;
             releaseEncoder();
         }
     }
@@ -233,15 +281,19 @@ final class ClipRecorder {
                         MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
                 muxer.setOrientationHint(orientation);
                 track = muxer.addTrack(format);
+                audioTrack = audioFormat == null ? -1 : muxer.addTrack(audioFormat);
                 muxer.start();
                 muxerStarted = true;
                 checkSpaceAtMs = SystemClock.elapsedRealtime() + 3000;
                 originUs = ring.groups.getFirst().get(0).pts;
                 lastUs = -1;
+                lastAudioUs = -1;
                 for (ArrayList<Sample> group : ring.groups)
                     for (Sample frame : group) write(frame);
+                for (AudioSample sample : audioRing) writeAudio(sample);
                 Diag.log(TAG, "muxer open " + partial.getName() + " groups=" + ring.groups.size()
-                        + " originUs=" + originUs + " lastUs=" + lastUs);
+                        + " originUs=" + originUs + " lastUs=" + lastUs + " audioTrack=" + audioTrack
+                        + " audioRing=" + audioRing.size() + " lastAudioUs=" + lastAudioUs);
                 listener.writing();
             } else if (next != null) {
                 if (SystemClock.elapsedRealtime() >= checkSpaceAtMs) {
@@ -276,6 +328,38 @@ final class ClipRecorder {
         lastUs = pts;
     }
 
+    /** Worker only: move newly encoded audio into the rolling buffer and the open clip. */
+    private void drainAudio() {
+        AudioSample a;
+        while ((a = audioQueue.poll()) != null) {
+            audioFrames++;
+            if (audioFrames == 1) Diag.log(TAG, "audio first sample pts=" + a.pts + " size=" + a.data.length);
+            audioRing.addLast(a);
+            audioRingBytes += a.data.length;
+            long limitUs = ring.durationUs + 2_000_000L;
+            while (!audioRing.isEmpty()
+                    && (a.pts - audioRing.peekFirst().pts > limitUs || audioRingBytes > 4L * 1024 * 1024)) {
+                audioRingBytes -= audioRing.removeFirst().data.length;
+            }
+            if (requested) writeAudio(a);
+        }
+    }
+
+    private void writeAudio(AudioSample a) {
+        if (muxer == null || !muxerStarted || audioTrack < 0) return;
+        long pts = (a.pts + audioShiftUs) - originUs;
+        if (pts < 0) return; // audio before the key frame that opens this clip
+        if (pts <= lastAudioUs) pts = lastAudioUs + 1;
+        if (direct == null || direct.capacity() < a.data.length)
+            direct = ByteBuffer.allocateDirect(Math.max(a.data.length, 256 * 1024));
+        sampleInfo.set(0, a.data.length, pts, 0);
+        direct.clear();
+        direct.put(a.data).flip();
+        muxer.writeSampleData(audioTrack, direct, sampleInfo);
+        lastAudioUs = pts;
+        audioSaved++;
+    }
+
     private void finish(boolean keep) {
         boolean ok = keep && muxerStarted && lastUs >= 0;
         if (muxer != null) {
@@ -286,6 +370,8 @@ final class ClipRecorder {
         }
         muxer = null;
         muxerStarted = false;
+        audioTrack = -1;
+        lastAudioUs = -1;
         File tmp = partial;
         partial = null;
         Diag.log(TAG, "finish keep=" + keep + " ok=" + ok + " lastUs=" + lastUs
@@ -344,6 +430,15 @@ final class ClipRecorder {
             this.data = data;
             this.pts = pts;
             this.key = key;
+        }
+    }
+
+    static final class AudioSample {
+        final byte[] data;
+        final long pts;
+        AudioSample(byte[] data, long pts) {
+            this.data = data;
+            this.pts = pts;
         }
     }
 
