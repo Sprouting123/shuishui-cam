@@ -1,6 +1,14 @@
 # 水水碗边相机 · Claude Code 交接
 
-截至 2026-12-17 23:45，当前版本为 0.5（versionCode 5），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存（均带 AAC 声音）、回放、另存到 Download、云同步自动上传均成功。已部署私有的云相册服务端（用户阿里云轻量服务器）。下一步是在真实水碗场景中试拍和调参。
+截至 2026-12-17 23:58，当前版本为 0.6（versionCode 6），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存（均带 AAC 声音）、回放、另存到 Download、云同步自动上传、**息屏值守**均成功。已部署私有的云相册服务端（用户阿里云轻量服务器）。下一步是在真实水碗场景中试拍和调参。
+
+## 0.6 新增：息屏值守（前台服务，已真机验证）
+
+- 架构调整：相机/预录/触发/保存在新前台服务 `WatchService`（`android:foregroundServiceType="camera|microphone"`，常驻低优先级通知频道 `watch`，带「停止并保存」动作）；`MainActivity` 只做界面，每 500ms 轮询 `WatchService` 的静态快照刷新文案，并通过 `WatchService.previewAvailable/previewUnavailable` 把 SurfaceView 的预览交给服务。新增权限：FOREGROUND_SERVICE、FOREGROUND_SERVICE_CAMERA、FOREGROUND_SERVICE_MICROPHONE、WAKE_LOCK、POST_NOTIFICATIONS；服务持有 `PARTIAL_WAKE_LOCK`（`shuishui:watch`），不再使用 `FLAG_KEEP_SCREEN_ON`。
+- `CameraPipe` 改造：预览是可选的。界面可见时输出 [SurfaceView, 编码器 surface]，用原来的 PixelCopy 做移动检测；界面 onStop/surfaceDestroyed 后输出切换为 [编码器 surface, 小尺寸 YUV `ImageReader`（≤640×480，第 0 平面 luma 直接喂 Motion，约 180ms 节流）]，用同一 CameraDevice 重建 capture session（`restartSession`），编码器/ClipRecorder/MediaRecorder 不重建；`setPreview(view)` 可在任意时刻切换。DirectRecorder 的 `direct.start()` 只调用一次（`directStarted`）。预览尺寸协商仍靠 `configurePreview` → 服务 `holder.setFixedSize(streamW, streamH)` → `surfaceChanged` → `previewAvailable` → `attachPreview` 帧尺寸匹配后 `pipe.setPreview(view)`。
+- 流程：开始按钮→权限检查→`WatchService.start(ctx, continuous)`；保存并回放→`WatchService.stop(ctx, saveIfEmpty=true, openAlbum=true)`（服务关闭后自己 `startActivity(ClipsActivity)`）；「停止并保存」按钮/通知栏动作→`stop(save=true)`；手动留片/灵敏度→ `WatchService.manual(ctx)` / `setThreshold`。服务的 tick 负责 15 秒无检测画面超时、存储与过热检查、通知栏每秒左右的倒计时更新。
+- 真机验证（2026-12-17 23:50–23:56）：亮屏值守、保存并回放（自动跳到回放页、新片段自动上传）正常。息屏测试：点开始值守→`input keyevent 26` 息屏，`mWakefulness=Dozing` 保持；`.part` 3.0MB→19.9MB 持续增长；唤醒了锁 `shuishui:watch`；息屏约 2 分钟触发 SPLIT：自动发布 122.3 秒/72.5MB 片段并立刻开始下一段；随后静止 15 秒 END 保存 29.3 秒片段；两段均在息屏期间自动上传到云端（服务器 24 条）。重新亮屏（仍锁屏）时服务保持前台运行；点停止后服务、通知、唤醒锁均释放。测试中第一次息屏第 7 秒被用户指纹解锁（日志 `Waking up ... reason=android.policy:FINGERPRINT`）导致重新测了一次——排查时先看电源日志确认是否人为唤醒。
+- 注意：息屏值守依赖前台服务 + 唤醒锁，MIUI 上已实测可行，但长时间运行耗电/发热明显；如被系统省电策略限制，可提醒用户在 MIUI 电池设置里把本应用设为「无限制」。`startForegroundService` 后必须在 5 秒内 `startForeground`（已在 startSession 开头调用）。
 
 ## 0.5 新增：云同步（已真机验证）
 
@@ -60,7 +68,7 @@
 
 ## 代码与构建
 
-- `src/cn/shuishui/cam/`：MainActivity 管界面和生命周期，CameraPipe 管 Camera2 双输出和预览采样，Motion 与 Trigger 管移动检测和时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段。
+- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务，CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）与热切换，Motion 与 Trigger 管移动检测和时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段。
 - 云相册服务端在 `cloud/`，已部署到用户服务器（细节见 `.local/cloud-credentials.txt`，该文件和 `.local/deploy_key` 都不可提交）。
 - 使用 Windows PowerShell 5.1 即可（本机 PATH 里没有 pwsh 7）。JDK 17、Android 35 平台与构建工具在 `$env:TEMP\ShuishuiCam-Build-v1`。
 
@@ -72,7 +80,7 @@ python -B -X utf8 './updates/test_update.py'
 ```
 
 - **保留 `.local/shuishui-test.p12`。** build.ps1 找不到密钥时会自动生成新密钥。不要卸载原应用或清除数据。签名证书 SHA-256 为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。不要分享 .local 文件夹或打进源码包。
-- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.5）以及 ClipsActivity 诊断页里的版本文字（0.5）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.5 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
+- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.6）以及 ClipsActivity 诊断页里的版本文字（0.6）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.6 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
 - checks/run.ps1 同时编译 Diag.java，checks 里的 Context/MediaFormat 桩已补齐对应方法。
 
 ## 无线更新（备用）

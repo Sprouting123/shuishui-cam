@@ -13,33 +13,27 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.*;
 import android.widget.*;
-import java.io.File;
 import java.util.ArrayList;
 import java.util.Locale;
 
+/** UI for the camera. The camera, recorder and motion trigger live in WatchService so watch
+ * mode keeps running while the screen is off or the app is in the background. */
 public final class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final int INK=0xff153e38, TEAL=0xff197564, PALE=0xffe3eee8,
             SUB=0xff526b65, RED=0xff9d402e, PAPER=0xfff8f7f2, WHITE=0xffffffff;
     private static final int MATCH=-1, WRAP=-2;
     private static final String[] SPECS={"灵敏","标准","抗干扰"};
     private static final float[] THRESHOLDS={.6f,1.5f,3f};
-    private final Trigger trigger=new Trigger();
     private final Handler main=new Handler(Looper.getMainLooper());
-    private CameraPipe pipe;
     private SurfaceView preview;
     private FrameLayout panel;
     private TextView status, detail, startBtn, manual, light, intro, album, sensitivity, numeric;
     private TextView watchMode,fullMode;
-    private boolean continuous, connecting, writing, explicitStop;
-    private int bufferWidth,bufferHeight;
-    private boolean visible, pending, ready, dimmed, closing, openAlbum;
-    private int saved, setting, videoWidth=9, videoHeight=16;
-    private long opened, firstFrame, lastChecked, lastStorage;
-    private String notice, lastSave;
+    private boolean continuous, dimmed;
+    private int videoWidth=9, videoHeight=16, setting;
     private static void display(TextView view,String s) {
         if (!s.contentEquals(view.getText())) view.setText(s);
     }
@@ -71,26 +65,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return new LinearLayout.LayoutParams(0,WRAP,w);
     }
     private void controls() {
-        boolean idle=pipe==null, run=ready&&!closing;
+        boolean active=WatchService.running, busy=WatchService.closing;
+        boolean idle=!active, run=WatchService.ready&&!busy;
         watchMode.setEnabled(idle);fullMode.setEnabled(idle);
         manual.setEnabled(run&&!continuous);manual.setAlpha(run&&!continuous?1:.45f);
-        sensitivity.setEnabled(!continuous&&!closing);sensitivity.setAlpha(continuous?.45f:1);
+        sensitivity.setEnabled(!continuous&&!busy);sensitivity.setAlpha(continuous?.45f:1);
         light.setEnabled(run);light.setAlpha(run?1:.45f);
-        startBtn.setEnabled(!closing);
-        album.setEnabled(!closing);
-        display(startBtn,closing?"正在保存…":idle?(continuous?"开始录像":"开始值守"):"停止并保存");
+        startBtn.setEnabled(!busy);
+        album.setEnabled(!busy);
+        display(startBtn,busy?"正在保存…":idle?(continuous?"开始录像":"开始值守"):"停止并保存");
         display(album,idle?"我的片段":"保存并回放");
     }
     private void chooseMode(boolean full) {
-        if (pipe!=null) return;
+        if (WatchService.running) return;
         continuous=full;
         watchMode.setBackground(back(full?PALE:INK,14));
         watchMode.setTextColor(full?INK:WHITE);
         fullMode.setBackground(back(full?INK:PALE,14));
         fullMode.setTextColor(full?WHITE:INK);
         watchMode.setSelected(!full);fullMode.setSelected(full);
-        if (notice==null) lastSave=null;
-        idle();
+        refresh();
     }
     private void changeSensitivity(){
         setting=(setting+1)%SPECS.length;
@@ -100,13 +94,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void setThreshold() {
         sensitivity.setText(SPECS[setting]+"  ▾");
         sensitivity.setContentDescription("切换灵敏度，当前"+SPECS[setting]);
-        trigger.threshold=THRESHOLDS[setting];
+        WatchService.setThreshold(THRESHOLDS[setting]);
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         Diag.init(getApplicationContext());
         CloudSync.init(getApplicationContext());
-        Diag.log("Main","open 0.5 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
+        Diag.log("Main","open 0.6 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
                 +" device="+Build.MANUFACTURER+" "+Build.MODEL+" hwAccel="
                 +((getApplicationInfo().flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED)!=0));
         LinearLayout root=new LinearLayout(this);
@@ -114,10 +108,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.setBackgroundColor(PAPER);
         root.setPadding(dp(16),dp(6),dp(16),dp(12));
         LinearLayout header=row();
-        header.addView(label("水水碗边相机  0.5",19,INK,true),flex(1));
+        header.addView(label("水水碗边相机  0.6",19,INK,true),flex(1));
         album=control("我的片段",TEAL,PALE,() -> {
-            if(pipe==null) goAlbum();
-            else {openAlbum=true;explicitStop=true;stop(null);}
+            if(WatchService.running) WatchService.stop(this,true,true);
+            else goAlbum();
         });
         header.addView(album);
         root.addView(header,MATCH,dp(56));
@@ -159,30 +153,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         opts.addView(light,flex(1.2f));
         opts.addView(new View(this),dp(8),1);
         manual=control("手动留片",INK,PALE,()->{
-            Diag.log("Main","manual tap ready="+ready+" continuous="+continuous);
-            if(ready&&!continuous) {apply(trigger.sample(SystemClock.elapsedRealtime(),0,true));refresh();}
+            Diag.log("Main","manual tap ready="+WatchService.ready);
+            if (WatchService.ready && !continuous) WatchService.manual(MainActivity.this);
         });
         opts.addView(manual,flex(1.2f));root.addView(opts);
         root.addView(new View(this),1,dp(9));
         startBtn=control("开始值守",WHITE,TEAL,()->{
-            if(pipe!=null) {explicitStop=true;stop(null);} else requestStart();
+            if(WatchService.running) WatchService.stop(MainActivity.this,true,false);
+            else requestStart();
         });
         startBtn.setTextSize(17);
         root.addView(startBtn,MATCH,dp(52));
         setContentView(root);
         chooseMode(false);
-    }
-    private void idle() {
-        controls();
-        intro.setVisibility(View.VISIBLE);
-        intro.setText("竖放手机，后摄对准水碗\n给水水走来的方向留点空间");
-        status.setText(notice!=null?"拍摄已停止":lastSave==null?"准备拍摄":"保存完成");
-        status.setTextColor(notice==null?INK:RED);
-        numeric.setText(saved==0?"仅存本机":"本次已存 "+saved+" 段");
-        detail.setText(notice!=null?notice:(lastSave==null?(continuous?
-                "从开始录到停止，单段上限 1 GB。\n含声音视频，锁屏或离开本页会停止。":
-                "移动触发  ·  预录约 12 秒  ·  静止后再录 15 秒\n含声音视频，保持应用在前台，锁屏将停止。"):
-                lastSave+"。点「我的片段」回放或另存。"));
     }
     private void resizePreview() {
         int pw=panel.getWidth(),ph=panel.getHeight();
@@ -212,162 +195,115 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if(!camera)ask.add(Manifest.permission.CAMERA);
             if(!mic)ask.add(Manifest.permission.RECORD_AUDIO);
             requestPermissions(ask.toArray(new String[0]),1);
-        } else {pending=true;tryOpen();}
+        } else beginService();
     }
     @Override public void onRequestPermissionsResult(int code,String[] p,int[] results) {
         super.onRequestPermissionsResult(code,p,results);
         if(code!=1)return;
         if(!granted(Manifest.permission.CAMERA)) {
-            notice="请在手机设置中允许本应用使用相机后重试。";idle();return;
+            Diag.log("Main","camera permission denied");
+            Toast.makeText(this,"请在手机设置中允许本应用使用相机后重试。",Toast.LENGTH_LONG).show();
+            return;
         }
         if(!granted(Manifest.permission.RECORD_AUDIO)) {
-            notice="请在手机设置中允许本应用使用麦克风，才能录制带声音的视频。";idle();return;
+            Diag.log("Main","microphone permission denied");
+            Toast.makeText(this,"请在手机设置中允许本应用使用麦克风，才能录制带声音的视频。",Toast.LENGTH_LONG).show();
+            return;
         }
-        pending=true;tryOpen();
+        beginService();
     }
-    @Override protected void onResume(){super.onResume();visible=true;tryOpen();CloudSync.kick(this);}
+    private void beginService() {
+        Diag.log("Main","start service mode="+(continuous?"continuous":"watch"));
+        if (preview.getHolder().getSurface().isValid()) WatchService.previewAvailable(preview);
+        WatchService.start(this, continuous);
+        refresh();
+    }
+    @Override protected void onResume(){
+        super.onResume();
+        if (preview.getHolder().getSurface().isValid()) WatchService.previewAvailable(preview);
+        CloudSync.kick(this);
+        main.removeCallbacks(tick);
+        main.post(tick);
+    }
     @Override protected void onPause(){
-        Diag.log("Main","pause pipe="+(pipe!=null));
-        visible=false;pending=false;openAlbum=false;
-        if(pipe!=null)stop(null);
+        main.removeCallbacks(tick);
         super.onPause();
     }
-    private void tryOpen() {
-        if (!pending||!visible||pipe!=null||!preview.getHolder().getSurface().isValid())return;
-        pending=false;
-        if(!ClipFiles.enoughSpace(this)){notice="可用空间不足，请先保留至少 512 MB 空间。";idle();return;}
-        notice=null;lastSave=null;saved=0;
-        trigger.reset();ready=closing=writing=explicitStop=connecting=false;
-        firstFrame=lastChecked=bufferWidth=bufferHeight=0;
-        opened=lastStorage=SystemClock.elapsedRealtime();
-        final int displayDegrees=getWindowManager().getDefaultDisplay().getRotation()*90;
-        Diag.log("Main","start mode="+(continuous?"continuous":"watch")+" displayDegrees="+displayDegrees);
-        pipe=new CameraPipe(this,new CameraPipe.Events() {
-            public void configurePreview(int w,int h,int rotation){Diag.log("Main","configurePreview "+w+"x"+h+" rot="+rotation);main.post(()->{
-                if (closing||pipe==null)return;
-                boolean portrait=rotation==90||rotation==270;
-                videoWidth=portrait?h:w;videoHeight=portrait?w:h;resizePreview();
-                bufferWidth=w;bufferHeight=h;
-                preview.getHolder().setFixedSize(w,h);
-                connectWhenReady();
-            });}
-            public void ready(){Diag.log("Main","camera ready");main.post(()->{
-                if (closing||pipe==null)return;
-                ready=true;intro.setVisibility(View.GONE);
-                if(continuous) firstFrame=SystemClock.elapsedRealtime();
-                controls();refresh();
-            });}
-            public void motion(float score) { main.post(()->checkMotion(score)); }
-            public void writing() { Diag.log("Main","writing");main.post(()->{
-                if (ready && !closing) {writing=true;refresh();}
-            });}
-            public void failed(String msg){Diag.log("Main","failed: "+msg);main.post(()->{
-                if (notice==null)notice=msg;if(pipe!=null)stop(notice);else idle();
-            });}
-            public void saved(String name){Diag.log("Main","saved: "+name);main.post(()->{
-                saved++;writing=false;lastSave="本次已存 "+saved+" 段";
-                CloudSync.onClipSaved(MainActivity.this,new File(name));
-                if(!closing&&pipe!=null)refresh();
-            });}
-            public void closed(){main.post(()->{
-                main.removeCallbacks(tick);
-                ready=false;closing=false;pipe=null;
-                Diag.log("Main","closed saved="+saved+" explicitStop="+explicitStop+" notice="+notice+" openAlbum="+openAlbum);
-                if(explicitStop&&saved==0&&notice==null)notice="没有可保存的视频帧。请用连续录像试拍 5 秒后再停。";
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                if(dimmed)dim(false);
-                idle();
-                if(openAlbum&&visible&&notice==null&&saved>0)goAlbum();
-                openAlbum=false;
-            });}
-        },continuous);
-        controls();
-        intro.setText("正在打开后置相机…");
-        status.setTextColor(INK);status.setText("连接中");numeric.setText("");
-        detail.setText("正在准备录像，请稍候。");
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        pipe.prepare(displayDegrees);
-        main.postDelayed(tick,1000);
+    @Override protected void onStop(){
+        // The service keeps recording; drop the preview so the camera can switch to the
+        // YUV motion stream while the screen is off or the app is in the background.
+        WatchService.previewUnavailable();
+        super.onStop();
     }
-    private void connectWhenReady() {
-        if (pipe==null||closing||connecting||bufferWidth==0)return;
-        SurfaceHolder h=preview.getHolder();
-        if(h.getSurface().isValid()&&h.getSurfaceFrame().width()==bufferWidth&&
-                h.getSurfaceFrame().height()==bufferHeight) {
-            connecting=true;
-            pipe.open(h.getSurface());
-        }
-    }
-    private void stop(String reason) {
-        Diag.log("Main","stop reason="+reason+" explicit="+explicitStop+" closing="+closing+" pipe="+(pipe!=null));
-        if (reason!=null)notice=reason;
-        pending=false;
-        if (pipe==null||closing)return;
-        closing=true;ready=false;
-        main.removeCallbacks(tick);
-        if(dimmed)dim(false);
-        controls();
-        status.setText("正在检查视频…");
-        pipe.close(explicitStop);
-    }
-    private void apply(Trigger.Action a) {
-        if (pipe!=null){if(a==Trigger.Action.START)writing=false;pipe.mark(a);}
-    }
+    @Override public void surfaceCreated(SurfaceHolder h){WatchService.previewAvailable(preview);}
+    @Override public void surfaceChanged(SurfaceHolder h,int format,int w,int height){WatchService.previewAvailable(preview);}
+    @Override public void surfaceDestroyed(SurfaceHolder h){WatchService.previewUnavailable();}
     private final Runnable tick=new Runnable(){
         @Override public void run(){
-            if (closing||pipe==null)return;
-            long now=SystemClock.elapsedRealtime();
-            if ((!continuous||!ready)&&now-(lastChecked>0?lastChecked:opened)>15000) {
-                stop(ready?"无法读取移动检测画面，请试连续录像。":"相机未能启动，请重试或切换拍摄模式。");return;
+            if (WatchService.running && !WatchService.previewAttached
+                    && preview.getHolder().getSurface().isValid()) {
+                WatchService.previewAvailable(preview);
             }
-            if(now-lastStorage>8000) {
-                lastStorage=now;
-                if(!ClipFiles.enoughSpace(MainActivity.this)){stop("可用空间不足 512 MB，已停止拍摄。");return;}
-                if(Build.VERSION.SDK_INT>=29 &&
-                        getSystemService(PowerManager.class).getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE) {
-                    stop("系统提示手机过热，请等设备降温再继续。");return;
-                }
-            }
-            if(ready)refresh();
-            main.postDelayed(this,1000);
+            refresh();
+            main.postDelayed(this,500);
         }
     };
     private void refresh() {
+        boolean active=WatchService.running, busy=WatchService.closing;
+        controls();
+        if (!active) {
+            if (dimmed) dim(false);
+            intro.setVisibility(View.VISIBLE);
+            display(intro,"竖放手机，后摄对准水碗\n给水水走来的方向留点空间");
+            String notice=WatchService.notice;
+            int saved=WatchService.saved;
+            status.setTextColor(notice==null?INK:RED);
+            display(status,notice!=null?"拍摄已停止":saved>0?"保存完成":"准备拍摄");
+            display(numeric,saved==0?"仅存本机":"本次已存 "+saved+" 段");
+            display(detail,notice!=null?notice:(saved>0?"本次已存 "+saved+" 段。点「我的片段」回放或另存。":
+                    (continuous?"从开始录到停止，单段上限 1 GB。\n含声音视频，可息屏录像，通知栏可停止。":
+                    "移动触发  ·  预录约 12 秒  ·  静止后再录 15 秒\n含声音视频，可息屏值守，通知栏可停止。")));
+            return;
+        }
+        int vw=WatchService.videoWidth, vh=WatchService.videoHeight;
+        if (vw!=videoWidth || vh!=videoHeight) { videoWidth=vw; videoHeight=vh; resizePreview(); }
+        if (WatchService.previewAttached) {
+            intro.setVisibility(View.GONE);
+        } else {
+            intro.setVisibility(View.VISIBLE);
+            display(intro,busy?"正在保存…":"正在打开后置相机…");
+        }
+        if (busy) {
+            status.setTextColor(INK);
+            display(status,"正在检查视频…");
+            display(numeric,"");
+            display(detail,vw+" × "+vh+"  ·  有声  ·  正在保存片段，请稍候");
+            return;
+        }
         long now=SystemClock.elapsedRealtime();
-        long elapsed=firstFrame==0?0:now-firstFrame;
+        long elapsed=WatchService.firstFrameAt==0?0:now-WatchService.firstFrameAt;
         long pre=Math.min(Trigger.PRE_SECONDS,elapsed/1000);
-        int color=(continuous||trigger.active())?RED:INK;
+        boolean trig=WatchService.active;
+        int color=(WatchService.continuous||trig)?RED:INK;
         if(status.getCurrentTextColor()!=color)status.setTextColor(color);
         String info;
-        if(continuous){
+        if (WatchService.continuous) {
             display(status,"连续录像中");
             display(numeric,String.format(Locale.CHINA,"%02d:%02d",elapsed/60000,elapsed/1000%60));
             info="点停止后保存为一段，单段上限 1 GB。";
         } else {
-            display(numeric,"已保存 "+saved+" 段");
-            if(trigger.active()){
-                display(status,writing?"正在录制  ·  "+((trigger.tailLeft(now)+999)/1000)+" 秒":"等待视频帧…");
-                info=writing?"静止 15 秒自动保存，移动会重置倒计时。":"已触发，正在等待可写入的视频。";
-            } else if(writing){
+            display(numeric,"已保存 "+WatchService.saved+" 段");
+            if (trig) {
+                long tail=WatchService.tailLeftMs;
+                display(status,WatchService.writing?"正在录制  ·  "+((tail+999)/1000)+" 秒":"等待视频帧…");
+                info=WatchService.writing?"静止 15 秒自动保存，移动会重置倒计时。可息屏值守。":"已触发，正在等待可写入的视频。";
+            } else if (WatchService.writing) {
                 display(status,"正在检查视频…");info="确认文件可读取后会更新片段数。";
             } else {
                 display(status,pre<Trigger.PRE_SECONDS?"预录中  "+pre+" / "+Trigger.PRE_SECONDS+" 秒":"等待水水出现");
-                info=saved==0?"若尚未触发，手动停止会保留最近约 12 秒。":"点「保存并回放」查看已存视频。";
+                info=WatchService.saved==0?"若尚未触发，手动停止会保留最近约 12 秒。":"点「保存并回放」查看已存视频。";
             }
         }
-        display(detail,videoWidth+" × "+videoHeight+"  ·  有声  ·  请保持前台运行\n"+info);
-    }
-    @Override public void surfaceCreated(SurfaceHolder h){tryOpen();}
-    @Override public void surfaceChanged(SurfaceHolder h,int format,int w,int height){connectWhenReady();}
-    @Override public void surfaceDestroyed(SurfaceHolder h){stop(null);}
-    private void checkMotion(float score) {
-        long now=SystemClock.elapsedRealtime();
-        if(!ready||closing||continuous)return;
-        lastChecked=now;
-        if(firstFrame==0)firstFrame=now;
-        if (now-firstFrame>=2000||trigger.active()) {
-            Trigger.Action a=trigger.sample(now,score,false);
-            if (a!=Trigger.Action.NONE) {Diag.log("Main","trigger "+a+" score="+String.format(Locale.US,"%.2f",score));apply(a);refresh();}
-        }
+        display(detail,vw+" × "+vh+"  ·  有声  ·  可息屏值守\n"+info);
     }
 }

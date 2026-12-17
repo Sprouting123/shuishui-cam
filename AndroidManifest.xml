@@ -1,10 +1,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="cn.shuishui.cam" android:versionCode="5" android:versionName="0.5">
+    package="cn.shuishui.cam" android:versionCode="6" android:versionName="0.6">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-feature android:name="android.hardware.camera" android:required="true"/>
     <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <application android:label="水水碗边相机" android:icon="@drawable/bowl"
@@ -19,5 +24,7 @@
         </activity>
         <activity android:name=".ClipsActivity" android:screenOrientation="portrait"
             android:exported="false"/>
+        <service android:name=".WatchService" android:exported="false"
+            android:foregroundServiceType="camera|microphone"/>
     </application>
 </manifest>
