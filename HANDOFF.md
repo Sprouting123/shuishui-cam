@@ -1,6 +1,14 @@
 # 水水碗边相机 · Claude Code 交接
 
-截至 2026-12-17 23:05，当前版本为 0.4（versionCode 4），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存（均带 AAC 声音）、回放、另存到 Download 均成功。修复了两处问题（见下）并新增了录音功能。下一步是在真实水碗场景中试拍和调参。
+截至 2026-12-17 23:45，当前版本为 0.5（versionCode 5），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存（均带 AAC 声音）、回放、另存到 Download、云同步自动上传均成功。已部署私有的云相册服务端（用户阿里云轻量服务器）。下一步是在真实水碗场景中试拍和调参。
+
+## 0.5 新增：云同步（已真机验证）
+
+- 服务端：`cloud/server.py`（Python 3 标准库，无第三方依赖）+ `cloud/shuishui-web.service`（systemd，User=admin，ReadWritePaths=/opt/shuishui/data，MemoryMax=300M）。部署在用户阿里云轻量服务器（Ubuntu 22.04，杭州；连接方式、网站密码与上传口令记录在 **未提交** 的 `.local/cloud-credentials.txt`，SSH 部署私钥 `.local/deploy_key`）。服务名 `shuishui-web`，监听 TCP 18080，数据在 `/opt/shuishui/data`（SQLite `shuishui.db` + `videos/`）。服务器原有 `robot-receiver`(127.0.0.1:8080) 与 nginx(443) 属于别的项目，不要改动。阿里云控制台防火墙已由用户放行 TCP 18080。
+- 服务端功能：密码登录（PBKDF2 + HMAC Cookie 30 天，失败限流）、`/clips` 列表、`/clip/<id>` 播放页（`<video controls playsinline>`）、`/video/<id>` 支持 Range 206、`?download=1`、删除（CSRF 校验）、`POST /api/upload`（`X-Upload-Token`、`X-File-Name`、`X-Clip-Time`，流式写临时文件、SHA-256 去重、解析 MP4 时长/宽高/是否含音轨）、`/api/clips`、`/healthz`。默认 HTTP 明文（无域名/备案）；以后有域名+备案可加 Caddy HTTPS。
+- App 端：新增 `CloudSync.java`（单后台线程上传队列，SharedPreferences 存服务器地址/上传口令/仅 Wi-Fi/已上传路径集合；Wi-Fi 判断用 ConnectivityManager，注意需要 `ACCESS_NETWORK_STATE` 权限，缺失会导致后台线程崩溃——首次实测踩过）；`ClipsActivity` 导航栏新增「云同步」按钮与设置弹窗（服务器地址、上传口令、仅 Wi-Fi、立即同步/保存并同步），列表状态行每秒刷新「云同步 已传/总数 · 上传中 x% / 待上传 n / 待重试」；`MainActivity` 保存回调里 `CloudSync.onClipSaved`，启动/回前台 `CloudSync.kick` 自动补传本地未上传片段。Manifest 增加 `INTERNET`、`ACCESS_NETWORK_STATE`，`usesCleartextTraffic="true"`。
+- 真机验证（2026-12-17 23:37–23:40）：用 adb 在 App 里填好服务器地址与上传口令后，17 个本地片段（139 MB）自动上传完成，网页列表与余量统计正常，Range 请求返回 206；随后连续录像录一段 7.8 秒带声音的新片段（4.79 MB），保存后无需任何操作自动出现在服务器（共 18 条）。首次 0.4 测试留下的 60 小时音轨损坏片段（Shui_20261217_230047_568…）已从手机与服务器删除。
+- 注意：之前设置保存时若进程立即崩溃，`SharedPreferences.apply()` 可能未落盘导致要重新填写；已修复导致崩溃的权限问题。
 
 ## 用户与设备
 
@@ -52,7 +60,8 @@
 
 ## 代码与构建
 
-- `src/cn/shuishui/cam/`：MainActivity 管界面和生命周期，CameraPipe 管 Camera2 双输出和预览采样，Motion 与 Trigger 管移动检测和时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存和诊断页，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段。
+- `src/cn/shuishui/cam/`：MainActivity 管界面和生命周期，CameraPipe 管 Camera2 双输出和预览采样，Motion 与 Trigger 管移动检测和时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段。
+- 云相册服务端在 `cloud/`，已部署到用户服务器（细节见 `.local/cloud-credentials.txt`，该文件和 `.local/deploy_key` 都不可提交）。
 - 使用 Windows PowerShell 5.1 即可（本机 PATH 里没有 pwsh 7）。JDK 17、Android 35 平台与构建工具在 `$env:TEMP\ShuishuiCam-Build-v1`。
 
 ```powershell
@@ -63,7 +72,7 @@ python -B -X utf8 './updates/test_update.py'
 ```
 
 - **保留 `.local/shuishui-test.p12`。** build.ps1 找不到密钥时会自动生成新密钥。不要卸载原应用或清除数据。签名证书 SHA-256 为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。不要分享 .local 文件夹或打进源码包。
-- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.4）以及 ClipsActivity 诊断页里的版本文字（0.4）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.4 最终版快照，不会随构建自动刷新。根目录另有 README.md 和「摆位与试拍.html」。
+- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.5）以及 ClipsActivity 诊断页里的版本文字（0.5）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.5 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
 - checks/run.ps1 同时编译 Diag.java，checks 里的 Context/MediaFormat 桩已补齐对应方法。
 
 ## 无线更新（备用）

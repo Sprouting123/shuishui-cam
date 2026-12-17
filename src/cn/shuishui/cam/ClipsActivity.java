@@ -15,12 +15,17 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
 import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.BaseAdapter;
+import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -61,7 +66,14 @@ public final class ClipsActivity extends Activity {
     private VideoView player;
     private MediaController controls;
     private int position;
-    private boolean playOnStart = true, copying;
+    private boolean playOnStart = true, copying, loaded, readableState;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable cloudTick = new Runnable() {
+        @Override public void run() {
+            updateAlbumStatus();
+            ui.postDelayed(this, 1000);
+        }
+    };
 
     private static final class Clip {
         final File file;
@@ -76,7 +88,8 @@ public final class ClipsActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         Diag.init(getApplicationContext());
-        Diag.log("Clips", "open 0.4");
+        CloudSync.init(getApplicationContext());
+        Diag.log("Clips", "open 0.5");
         setTitle("水水的片段");
         if (getActionBar() != null) getActionBar().hide();
         getWindow().setStatusBarColor(PAPER);
@@ -107,6 +120,8 @@ public final class ClipsActivity extends Activity {
         nav.addView(action("刷新", GREEN, PALE, this::scan));
         nav.addView(new View(this), dp(8), 1);
         nav.addView(action("诊断", GREEN, PALE, this::showDiag));
+        nav.addView(new View(this), dp(8), 1);
+        nav.addView(action("云同步", GREEN, PALE, this::showCloud));
         album.addView(nav);
         TextView title = text("水水的片段", 26, INK, true);
         title.setPadding(0, dp(20), 0, dp(6));
@@ -174,9 +189,12 @@ public final class ClipsActivity extends Activity {
                 clips.clear();
                 clips.addAll(found);
                 rows.notifyDataSetChanged();
-                status.setText(readable ? clips.size() + " 段  ·  卸载应用前，请先另存喜欢的片段" : "无法读取本机存储");
+                loaded = true;
+                readableState = readable;
+                updateAlbumStatus();
                 empty.setText(readable ? "还没有片段\n拍摄完成后，就能在这里看到水水了"
                         : "暂时打不开相册\n请检查手机存储后点「刷新」");
+                CloudSync.kick(ClipsActivity.this);
             });
         });
     }
@@ -277,6 +295,9 @@ public final class ClipsActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         startPlayer();
+        CloudSync.kick(this);
+        ui.removeCallbacks(cloudTick);
+        ui.postDelayed(cloudTick, 500);
     }
 
     @Override protected void onPause() {
@@ -289,6 +310,7 @@ public final class ClipsActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        ui.removeCallbacks(cloudTick);
         releasePlayer();
         super.onStop();
     }
@@ -392,7 +414,7 @@ public final class ClipsActivity extends Activity {
 
     private String diagReport() {
         StringBuilder sb = new StringBuilder();
-        sb.append("水水碗边相机 0.4 · Android ").append(Build.VERSION.RELEASE)
+        sb.append("水水碗边相机 0.5 · Android ").append(Build.VERSION.RELEASE)
                 .append(" (API ").append(Build.VERSION.SDK_INT).append(") · ")
                 .append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         sb.append("现在 ").append(date.format(new Date())).append('\n');
@@ -414,6 +436,70 @@ public final class ClipsActivity extends Activity {
         }
         sb.append("---- 日志 ----\n").append(Diag.dump());
         return sb.toString();
+    }
+
+    private void updateAlbumStatus() {
+        if (!loaded || status == null) return;
+        String base = readableState ? clips.size() + " 段" : "无法读取本机存储";
+        String cloud = CloudSync.shortStatus(this);
+        String line = cloud == null ? base + "  ·  卸载应用前，请先另存喜欢的片段" : base + "  ·  " + cloud;
+        if (!line.contentEquals(status.getText())) status.setText(line);
+    }
+
+    private void saveCloud(EditText url, EditText token, CheckBox wifi) {
+        CloudSync.saveConfig(this, url.getText().toString(), token.getText().toString(), wifi.isChecked());
+        CloudSync.init(getApplicationContext());
+        updateAlbumStatus();
+        note(CloudSync.isConfigured(this) ? "云同步设置已保存" : "请填写服务器地址和上传口令");
+    }
+
+    private void showCloud() {
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+        final TextView state = text(CloudSync.isConfigured(this)
+                ? "当前状态：" + CloudSync.detailStatus(this)
+                : "填写服务器地址和上传口令后，新保存的片段会自动上传（可限制仅 Wi-Fi）。", 13, MUTED, false);
+        state.setPadding(0, 0, 0, dp(8));
+        box.addView(state);
+        final EditText url = new EditText(this);
+        url.setHint("服务器地址，例如 http://1.2.3.4:18080");
+        url.setText(CloudSync.serverUrl(this));
+        url.setSingleLine(true);
+        url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        url.setTextSize(15);
+        box.addView(url);
+        final EditText token = new EditText(this);
+        token.setHint("上传口令");
+        token.setText(CloudSync.uploadToken(this));
+        token.setSingleLine(true);
+        token.setInputType(InputType.TYPE_CLASS_TEXT);
+        token.setTextSize(15);
+        box.addView(token);
+        final CheckBox wifi = new CheckBox(this);
+        wifi.setText("仅 Wi-Fi 时上传");
+        wifi.setTextSize(15);
+        wifi.setTextColor(INK);
+        wifi.setChecked(CloudSync.wifiOnly(this));
+        box.addView(wifi);
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("云同步")
+                .setView(box)
+                .setPositiveButton("保存并同步", null)
+                .setNeutralButton("立即同步", null)
+                .setNegativeButton("关闭", null)
+                .create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            saveCloud(url, token, wifi);
+            dialog.dismiss();
+        });
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            saveCloud(url, token, wifi);
+            CloudSync.kick(this);
+            updateAlbumStatus();
+            dialog.dismiss();
+        });
     }
 
     private void showDiag() {

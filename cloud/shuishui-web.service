@@ -1,0 +1,27 @@
+[Unit]
+Description=Shuishui cloud album (video upload + phone web viewer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=admin
+Group=admin
+WorkingDirectory=/opt/shuishui
+ExecStart=/usr/bin/python3 -I -B /opt/shuishui/server.py /opt/shuishui/config.json
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/shuishui/data
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=300M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

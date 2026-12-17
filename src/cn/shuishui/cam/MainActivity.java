@@ -17,6 +17,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.*;
 import android.widget.*;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Locale;
 
@@ -104,7 +105,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         Diag.init(getApplicationContext());
-        Diag.log("Main","open 0.4 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
+        CloudSync.init(getApplicationContext());
+        Diag.log("Main","open 0.5 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
                 +" device="+Build.MANUFACTURER+" "+Build.MODEL+" hwAccel="
                 +((getApplicationInfo().flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED)!=0));
         LinearLayout root=new LinearLayout(this);
@@ -112,7 +114,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.setBackgroundColor(PAPER);
         root.setPadding(dp(16),dp(6),dp(16),dp(12));
         LinearLayout header=row();
-        header.addView(label("水水碗边相机  0.4",19,INK,true),flex(1));
+        header.addView(label("水水碗边相机  0.5",19,INK,true),flex(1));
         album=control("我的片段",TEAL,PALE,() -> {
             if(pipe==null) goAlbum();
             else {openAlbum=true;explicitStop=true;stop(null);}
@@ -223,7 +225,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         pending=true;tryOpen();
     }
-    @Override protected void onResume(){super.onResume();visible=true;tryOpen();}
+    @Override protected void onResume(){super.onResume();visible=true;tryOpen();CloudSync.kick(this);}
     @Override protected void onPause(){
         Diag.log("Main","pause pipe="+(pipe!=null));
         visible=false;pending=false;openAlbum=false;
@@ -264,6 +266,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             });}
             public void saved(String name){Diag.log("Main","saved: "+name);main.post(()->{
                 saved++;writing=false;lastSave="本次已存 "+saved+" 段";
+                CloudSync.onClipSaved(MainActivity.this,new File(name));
                 if(!closing&&pipe!=null)refresh();
             });}
             public void closed(){main.post(()->{
