@@ -5,7 +5,7 @@
 ## 组成
 
 - `server.py`：单文件 HTTP 服务（默认监听 `0.0.0.0:18080`，可在 `config.json` 改）。
-  - 网页：`/login` 密码登录（PBKDF2 哈希 + HMAC 签名 Cookie，30 天有效）、`/clips` 片段列表、`/clip/<id>` 播放页（HTML5 `<video playsinline>`，iPhone Safari 可直接播放）、`/video/<id>` 视频流（支持 HTTP Range，拖动进度条正常）、`?download=1` 下载、删除（带 CSRF 校验）。
+  - 网页：`/login` 密码登录（PBKDF2 哈希 + HMAC 签名 Cookie，30 天有效）、`/clips` 片段列表（每段带勾选框，可全选本页后 `POST /clips/delete` 批量删除）、`/clip/<id>` 播放页（HTML5 `<video playsinline>`，iPhone Safari 可直接播放）、`/video/<id>` 视频流（支持 HTTP Range，拖动进度条正常）、`?download=1` 下载、单个删除与批量删除（均带 CSRF 校验）。
   - 接口：`POST /api/upload`（请求头 `X-Upload-Token` 校验上传口令，`Content-Length` 必填，流式写入临时文件后按 SHA-256 去重，解析 MP4 时长/分辨率/是否含音轨），`GET /api/clips`（需登录），`GET /healthz` 健康检查。
   - 记录格式：`data/shuishui.db`（SQLite），视频文件 `data/videos/<id>.mp4`。磁盘剩余空间不足 512 MB 时拒绝上传（HTTP 507）并显示在页面上。
 - `shuishui-web.service`：systemd 单元（`User=admin`，`ProtectSystem=strict`，`ReadWritePaths=/opt/shuishui/data`，`MemoryMax=300M`）。

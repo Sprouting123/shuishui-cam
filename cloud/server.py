@@ -247,7 +247,11 @@ h1{font-size:24px;margin:0}
 button,.btn{font:600 15px/1 inherit;color:#fff;background:#176757;border:0;border-radius:12px;padding:12px 16px;display:inline-block;text-align:center;cursor:pointer}
 button.link,.btn.light{color:#176757;background:#e3eee8}
 button.danger,.btn.danger{color:#a03e32;background:#f8e9e4}
-.card{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#fff;border-radius:16px;padding:16px;margin-bottom:10px;color:inherit}
+.card{display:flex;align-items:center;justify-content:space-between;gap:10px;background:#fff;border-radius:16px;padding:14px 16px;margin-bottom:10px;color:inherit}
+.cardmain{flex:1;display:flex;align-items:center;justify-content:space-between;gap:12px;color:inherit;min-width:0}
+.pickbar{display:flex;align-items:center;justify-content:space-between;margin:0 0 10px;color:#5b6f6a;font-size:14px}
+.pickbar label{display:flex;align-items:center;gap:6px}
+.pick{width:22px;height:22px;flex:0 0 22px;margin:4px 2px 4px 0;accent-color:#176757}
 .card .when{font-size:17px;font-weight:600}
 .card .meta{font-size:13px;color:#5b6f6a;margin-top:2px}
 .card .go{color:#176757;font-weight:600;white-space:nowrap}
@@ -289,6 +293,7 @@ def render_login(error=""):
 
 
 def render_list(rows, total, page_no, disk_free, disk_total, session_value):
+    csrf = html.escape(csrf_for(session_value))
     parts = ['<main><header><h1>水水的片段</h1>'
              '<form method="post" action="/logout"><button class="link" type="submit">退出</button></form>'
              '</header>']
@@ -296,17 +301,34 @@ def render_list(rows, total, page_no, disk_free, disk_total, session_value):
                  % (total, fmt_size(disk_free), fmt_size(disk_total)))
     if not rows:
         parts.append('<div class="empty">还没有片段<br>手机拍完并上传后，就会出现在这里</div>')
-    for r in rows:
-        bits = []
-        d = fmt_duration(r["duration_ms"])
-        if d:
-            bits.append("时长 " + d)
-        bits.append(fmt_size(r["size"]))
-        bits.append("有声" if r["has_audio"] else "无声")
+    else:
         parts.append(
-            '<a class="card" href="/clip/%s"><div><div class="when">%s</div>'
-            '<div class="meta">%s</div></div><div class="go">播放 ›</div></a>'
-            % (html.escape(r["id"]), html.escape(fmt_time(r["clip_time_ms"])), html.escape(" · ".join(bits))))
+            '<form method="post" action="/clips/delete" id="pickform" '
+            "onsubmit=\"var n=document.querySelectorAll('input[name=ids]:checked').length;"
+            "if(!n){alert('请先勾选要删除的片段');return false;}"
+            "return confirm('删除选中的 '+n+' 段视频？删除后无法恢复。');\">"
+            '<input type="hidden" name="csrf" value="%s">' % csrf)
+        parts.append(
+            "<div class=\"pickbar\"><label><input type=\"checkbox\" class=\"pick\" id=\"pickall\" "
+            "onclick=\"var c=this.checked;document.querySelectorAll('input[name=ids]')"
+            ".forEach(function(x){x.checked=c;})\"> 全选本页</label>"
+            '<button class="danger" type="submit">删除所选</button></div>')
+        for r in rows:
+            bits = []
+            d = fmt_duration(r["duration_ms"])
+            if d:
+                bits.append("时长 " + d)
+            bits.append(fmt_size(r["size"]))
+            bits.append("有声" if r["has_audio"] else "无声")
+            when = html.escape(fmt_time(r["clip_time_ms"]))
+            parts.append(
+                '<div class="card"><input class="pick" type="checkbox" name="ids" value="%s" '
+                'aria-label="选择 %s">'
+                '<a class="cardmain" href="/clip/%s"><div><div class="when">%s</div>'
+                '<div class="meta">%s</div></div><div class="go">播放 ›</div></a></div>'
+                % (html.escape(r["id"]), when, html.escape(r["id"]), when,
+                   html.escape(" · ".join(bits))))
+        parts.append('</form>')
     if total > (page_no + 1) * PAGE_SIZE:
         parts.append('<a class="more" href="/clips?page=%d">下一页 ›</a>' % (page_no + 1))
     if page_no > 0:
@@ -577,6 +599,9 @@ class Handler(BaseHTTPRequestHandler):
             cid = path[len("/clip/"):-len("/delete")]
             self.handle_delete(cid)
             return
+        if path == "/clips/delete":
+            self.handle_batch_delete()
+            return
         self.send_body(404, "not found")
 
     def _too_many_failures(self, ip):
@@ -629,6 +654,45 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             sys.stderr.write("deleted clip %s (%s)\n" % (cid, row["name"]))
+        self.redirect("/clips")
+
+    def handle_batch_delete(self):
+        if not self.authed():
+            self.redirect("/login")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 65536:
+            self.send_body(400, "请求无效", "text/plain; charset=utf-8")
+            return
+        data = self.rfile.read(length).decode("utf-8", "replace")
+        form = urllib.parse.parse_qs(data, keep_blank_values=True)
+        csrf = (form.get("csrf") or [""])[0]
+        if not hmac.compare_digest(csrf, csrf_for(self.session_value())):
+            self.send_body(403, "请求校验失败，请返回重试", "text/plain; charset=utf-8")
+            return
+        ids = form.get("ids", [])
+        deleted = 0
+        conn = db()
+        try:
+            for cid in ids:
+                row = conn.execute("SELECT * FROM clips WHERE id=?", (cid,)).fetchone()
+                if not row:
+                    continue
+                conn.execute("DELETE FROM clips WHERE id=?", (cid,))
+                conn.commit()
+                try:
+                    os.remove(os.path.join(VIDEOS, os.path.basename(row["file"])))
+                except OSError:
+                    pass
+                deleted += 1
+                sys.stderr.write("deleted clip %s (%s)\n" % (cid, row["name"]))
+        finally:
+            conn.close()
+        sys.stderr.write("batch delete removed %d of %d requested\n" % (deleted, len(ids)))
+        sys.stderr.flush()
         self.redirect("/clips")
 
     def handle_upload(self):

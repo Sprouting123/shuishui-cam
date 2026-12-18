@@ -42,9 +42,11 @@ import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Private, device-local album. Only explicit exports go to a document provider. */
 public final class ClipsActivity extends Activity {
@@ -57,10 +59,13 @@ public final class ClipsActivity extends Activity {
     private static final ExecutorService DISK = Executors.newSingleThreadExecutor();
     private final SimpleDateFormat date = new SimpleDateFormat("yyyy年M月d日  HH:mm:ss", Locale.CHINA);
     private final ArrayList<Clip> clips = new ArrayList<>();
+    private final HashSet<String> picked = new HashSet<>();
     private final Rows rows = new Rows();
     private FrameLayout root, screen;
-    private LinearLayout album;
-    private TextView status, empty, save, remove;
+    private LinearLayout album, selectBar;
+    private ListView listView;
+    private TextView status, empty, save, remove, manage, selectAllBtn, clearAllBtn, deleteBtn;
+    private boolean managing;
     private Clip selected;
     private File pendingExport;
     private VideoView player;
@@ -89,7 +94,7 @@ public final class ClipsActivity extends Activity {
         super.onCreate(state);
         Diag.init(getApplicationContext());
         CloudSync.init(getApplicationContext());
-        Diag.log("Clips", "open 0.6");
+        Diag.log("Clips", "open 0.7");
         setTitle("水水的片段");
         if (getActionBar() != null) getActionBar().hide();
         getWindow().setStatusBarColor(PAPER);
@@ -123,26 +128,47 @@ public final class ClipsActivity extends Activity {
         nav.addView(new View(this), dp(8), 1);
         nav.addView(action("云同步", GREEN, PALE, this::showCloud));
         album.addView(nav);
+        LinearLayout titleRow = bar();
         TextView title = text("水水的片段", 26, INK, true);
         title.setPadding(0, dp(20), 0, dp(6));
-        album.addView(title);
+        titleRow.addView(title, weight());
+        manage = action("管理", GREEN, PALE, this::toggleManage);
+        titleRow.addView(manage);
+        album.addView(titleRow);
         status = text("", 14, MUTED, false);
         status.setPadding(0, 0, 0, dp(16));
         album.addView(status);
         FrameLayout content = new FrameLayout(this);
         album.addView(content, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        ListView list = new ListView(this);
-        list.setDivider(new ColorDrawable(Color.TRANSPARENT));
-        list.setDividerHeight(dp(9));
-        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
-        list.setAdapter(rows);
-        list.setOnItemClickListener((parent, view, index, id) -> open(rows.getItem(index)));
-        content.addView(list, MATCH, MATCH);
+        listView = new ListView(this);
+        listView.setDivider(new ColorDrawable(Color.TRANSPARENT));
+        listView.setDividerHeight(dp(9));
+        listView.setSelector(new ColorDrawable(Color.TRANSPARENT));
+        listView.setAdapter(rows);
+        listView.setOnItemClickListener((parent, view, index, id) -> {
+            Clip c = rows.getItem(index);
+            if (managing) togglePick(c);
+            else open(c);
+        });
+        content.addView(listView, MATCH, MATCH);
         empty = text("正在读取片段…", 16, MUTED, false);
         empty.setGravity(Gravity.CENTER);
         empty.setLineSpacing(dp(6), 1);
         content.addView(empty, MATCH, MATCH);
-        list.setEmptyView(empty);
+        listView.setEmptyView(empty);
+        selectBar = bar();
+        selectAllBtn = action("全选", GREEN, PALE, this::toggleSelectAll);
+        clearAllBtn = action("清空全部", RED, 0xfff8e9e4, this::confirmClearAll);
+        deleteBtn = action("删除所选", Color.WHITE, RED, this::confirmDeletePicked);
+        selectBar.addView(selectAllBtn, new LinearLayout.LayoutParams(0, WRAP, 1));
+        selectBar.addView(new View(this), dp(8), 1);
+        selectBar.addView(clearAllBtn, new LinearLayout.LayoutParams(0, WRAP, 1));
+        selectBar.addView(new View(this), dp(8), 1);
+        selectBar.addView(deleteBtn, new LinearLayout.LayoutParams(0, WRAP, 1.2f));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        barLp.topMargin = dp(10);
+        album.addView(selectBar, barLp);
+        selectBar.setVisibility(View.GONE);
         if (state != null) {
             pendingExport = (File) state.getSerializable("export");
             File file = (File) state.getSerializable("selected");
@@ -188,9 +214,15 @@ public final class ClipsActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 clips.clear();
                 clips.addAll(found);
-                rows.notifyDataSetChanged();
+                if (managing) {
+                    HashSet<String> alive = new HashSet<>();
+                    for (Clip c : clips) alive.add(c.file.getAbsolutePath());
+                    picked.retainAll(alive);
+                    if (clips.isEmpty()) { managing = false; picked.clear(); }
+                }
                 loaded = true;
                 readableState = readable;
+                applyManageUI();
                 updateAlbumStatus();
                 empty.setText(readable ? "还没有片段\n拍摄完成后，就能在这里看到水水了"
                         : "暂时打不开相册\n请检查手机存储后点「刷新」");
@@ -210,6 +242,11 @@ public final class ClipsActivity extends Activity {
                 row = bar();
                 row.setPadding(dp(16), dp(16), dp(16), dp(16));
                 row.setBackground(surface(Color.WHITE));
+                TextView check = text("✓", 16, Color.WHITE, true);
+                check.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(dp(28), dp(28));
+                cp.rightMargin = dp(12);
+                row.addView(check, cp);
                 LinearLayout info = new LinearLayout(ClipsActivity.this);
                 info.setOrientation(LinearLayout.VERTICAL);
                 info.addView(text("", 16, INK, true));
@@ -220,10 +257,142 @@ public final class ClipsActivity extends Activity {
                 row.addView(text("播放  ›", 15, GREEN, true));
             }
             Clip clip = getItem(i);
-            LinearLayout info = (LinearLayout) row.getChildAt(0);
+            TextView check = (TextView) row.getChildAt(0);
+            LinearLayout info = (LinearLayout) row.getChildAt(1);
+            TextView play = (TextView) row.getChildAt(2);
             ((TextView) info.getChildAt(0)).setText(date.format(new Date(clip.time)));
             ((TextView) info.getChildAt(1)).setText(Formatter.formatFileSize(ClipsActivity.this, clip.bytes));
+            boolean on = picked.contains(clip.file.getAbsolutePath());
+            if (managing) {
+                check.setVisibility(View.VISIBLE);
+                check.setBackground(circle(on ? GREEN : PALE, on ? GREEN : 0xffb9cdc7));
+                check.setTextColor(on ? Color.WHITE : 0x00000000);
+                play.setVisibility(View.GONE);
+            } else {
+                check.setVisibility(View.GONE);
+                play.setVisibility(View.VISIBLE);
+            }
             return row;
+        }
+    }
+
+    private GradientDrawable circle(int fill, int strokeColor) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(fill);
+        g.setStroke(dp(1), strokeColor);
+        return g;
+    }
+
+    private void toggleManage() {
+        if (!managing && clips.isEmpty()) { note("还没有片段"); return; }
+        managing = !managing;
+        picked.clear();
+        applyManageUI();
+    }
+
+    private void exitManage() {
+        if (!managing) return;
+        managing = false;
+        picked.clear();
+        applyManageUI();
+    }
+
+    private void applyManageUI() {
+        if (manage == null) return;
+        manage.setText(managing ? "完成" : "管理");
+        boolean canManage = managing || !clips.isEmpty();
+        manage.setEnabled(canManage);
+        manage.setAlpha(canManage ? 1f : 0.45f);
+        selectBar.setVisibility(managing ? View.VISIBLE : View.GONE);
+        updateSelectBar();
+        rows.notifyDataSetChanged();
+    }
+
+    private void updateSelectBar() {
+        if (selectBar == null) return;
+        int n = picked.size();
+        selectAllBtn.setText(n == clips.size() && n > 0 ? "取消全选" : "全选");
+        deleteBtn.setText("删除所选 " + n);
+        deleteBtn.setSingleLine(true);
+        deleteBtn.setEnabled(n > 0);
+        deleteBtn.setAlpha(n > 0 ? 1f : 0.45f);
+        boolean hasClips = !clips.isEmpty();
+        clearAllBtn.setEnabled(hasClips);
+        clearAllBtn.setAlpha(hasClips ? 1f : 0.45f);
+    }
+
+    private void togglePick(Clip c) {
+        String p = c.file.getAbsolutePath();
+        if (!picked.remove(p)) picked.add(p);
+        rows.notifyDataSetChanged();
+        updateSelectBar();
+    }
+
+    private void toggleSelectAll() {
+        if (picked.size() == clips.size()) {
+            picked.clear();
+        } else {
+            picked.clear();
+            for (Clip c : clips) picked.add(c.file.getAbsolutePath());
+        }
+        rows.notifyDataSetChanged();
+        updateSelectBar();
+    }
+
+    private ArrayList<Clip> pickedClips() {
+        ArrayList<Clip> out = new ArrayList<>();
+        for (Clip c : clips) if (picked.contains(c.file.getAbsolutePath())) out.add(c);
+        return out;
+    }
+
+    private void confirmDeletePicked() {
+        final ArrayList<Clip> targets = pickedClips();
+        if (targets.isEmpty()) return;
+        confirmDeleteList(targets, "删除所选 " + targets.size() + " 段视频？",
+                "删除后无法恢复，已另存或已上传云端的副本不受影响。");
+    }
+
+    private void confirmClearAll() {
+        if (clips.isEmpty()) return;
+        confirmDeleteList(new ArrayList<>(clips), "清空全部 " + clips.size() + " 段视频？",
+                "删除后无法恢复，已另存或已上传云端的副本不受影响。");
+    }
+
+    private void confirmDeleteList(final ArrayList<Clip> targets, String title, String message) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", (dialog, which) -> deleteClips(targets)).show();
+    }
+
+    private void deleteClips(final ArrayList<Clip> targets) {
+        if (targets.isEmpty()) return;
+        managing = false;
+        picked.clear();
+        clips.removeAll(targets);
+        applyManageUI();
+        updateAlbumStatus();
+        Diag.log("Clips", "delete requested count=" + targets.size());
+        final int total = targets.size();
+        final AtomicInteger finished = new AtomicInteger();
+        final AtomicInteger failed = new AtomicInteger();
+        for (final Clip c : targets) {
+            // Same single-thread executor as exports/scans: deletion never races a pending copy.
+            DISK.execute(() -> {
+                boolean ok;
+                try { ok = c.file.delete(); } catch (SecurityException e) { ok = false; }
+                if (!ok && c.file.exists()) failed.incrementAndGet();
+                Diag.log("Clips", "delete " + c.file.getName() + " ok=" + ok);
+                if (finished.incrementAndGet() == total) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        int bad = failed.get();
+                        note(bad == 0 ? "已删除 " + total + " 段"
+                                : "已删除 " + (total - bad) + " 段，" + bad + " 段未能删除");
+                        scan();
+                    });
+                }
+            });
         }
     }
 
@@ -326,7 +495,11 @@ public final class ClipsActivity extends Activity {
     @Override public void onBackPressed() { navigateBack(); }
 
     private void navigateBack() {
-        if (selected == null) { finish(); return; }
+        if (selected == null) {
+            if (managing) { exitManage(); return; }
+            finish();
+            return;
+        }
         releasePlayer();
         selected = null;
         position = 0;
@@ -414,7 +587,7 @@ public final class ClipsActivity extends Activity {
 
     private String diagReport() {
         StringBuilder sb = new StringBuilder();
-        sb.append("水水碗边相机 0.6 · Android ").append(Build.VERSION.RELEASE)
+        sb.append("水水碗边相机 0.7 · Android ").append(Build.VERSION.RELEASE)
                 .append(" (API ").append(Build.VERSION.SDK_INT).append(") · ")
                 .append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         sb.append("现在 ").append(date.format(new Date())).append('\n');

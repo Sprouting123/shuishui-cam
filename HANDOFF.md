@@ -1,6 +1,12 @@
 # 水水碗边相机 · Claude Code 交接
 
-截至 2026-12-17 23:58，当前版本为 0.6（versionCode 6），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存（均带 AAC 声音）、回放、另存到 Download、云同步自动上传、**息屏值守**均成功。已部署私有的云相册服务端（用户阿里云轻量服务器）。下一步是在真实水碗场景中试拍和调参。
+截至 2026-12-18 21:48，当前版本为 0.7（versionCode 7），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存（均带 AAC 声音）、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。已部署私有的云相册服务端（用户阿里云轻量服务器）。下一步是在真实水碗场景中试拍和调参。
+
+## 0.7 新增：批量删除（已真机验证）
+
+- App「我的片段」：标题行右侧新增「管理 / 完成」按钮（`manage`）。管理模式下每行左侧显示 28dp 圆形勾选标记（`Rows.getView` 用 `circle()` 绘制，选中填充 GREEN 白勾，未选 PALE 描边），右侧「播放 ›」隐藏，点击整行切换选中（`picked` HashSet 存绝对路径）；底部出现 `selectBar`：全选/取消全选、清空全部（删除当前列表全部）、删除所选 N（按 `picked` 过滤，按钮文字 `删除所选 n` 且 setSingleLine 防换行）。删除有二次确认弹窗，确认后从内存列表移除、通过既有 `DISK` 单线程执行器逐文件删除（与另存/扫描串行，避免竞争），全部完成后 toast 并 `scan()` 刷新；`navigateBack()` 在管理模式下先退出管理。`scan()` 会清理已不存在的选中项，列表为空时自动退出管理并禁用「管理」。
+- 服务端 `cloud/server.py`：`/clips` 列表页改为表单包裹（`POST /clips/delete` + csrf hidden），每段前加 `name="ids"` 复选框，顶部「全选本页」+「删除所选」（内联 JS 校验与确认），`handle_batch_delete()` 用 `parse_qs` 读取多个 ids 逐个删库删文件后 302 回 `/clips`；单个删除 `/clip/<id>/delete` 不变。已重新部署到服务器（scp server.py + `systemctl restart shuishui-web`）并用线上临时片段验证 302 删除成功。
+- 真机验证（2026-12-18 21:44–21:46）：本地 69 段（1.65 GB，昨夜息屏值守连续录制并自动上传；云端 19 段——用户今早 09:02 在旧网页逐个删了 55 段旧测试片段，所以才有批量删除需求）→ 点「管理」出现勾选圈与底部栏 → 单勾 2 行显示 ✓ 且「删除所选 2」可点 → 全选 69 显示「取消全选」「删除所选 69」→ 取消全选归零 → 再选 2 段删除 → 确认弹窗 → 本地 69→67 段、服务器仍 19 条、自动退出管理并刷新。
 
 ## 0.6 新增：息屏值守（前台服务，已真机验证）
 
@@ -80,7 +86,7 @@ python -B -X utf8 './updates/test_update.py'
 ```
 
 - **保留 `.local/shuishui-test.p12`。** build.ps1 找不到密钥时会自动生成新密钥。不要卸载原应用或清除数据。签名证书 SHA-256 为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。不要分享 .local 文件夹或打进源码包。
-- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.6）以及 ClipsActivity 诊断页里的版本文字（0.6）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.6 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
+- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.7）以及 ClipsActivity 诊断页里的版本文字（0.7）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.7 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
 - checks/run.ps1 同时编译 Diag.java，checks 里的 Context/MediaFormat 桩已补齐对应方法。
 
 ## 无线更新（备用）
