@@ -73,8 +73,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         light.setEnabled(run);light.setAlpha(run?1:.45f);
         startBtn.setEnabled(!busy);
         album.setEnabled(!busy);
-        display(startBtn,busy?"正在保存…":idle?(continuous?"开始录像":"开始值守"):"停止并保存");
-        display(album,idle?"我的片段":"保存并回放");
+        String busyText=WatchService.closingSaves?"正在保存…":"正在停止…";
+        display(startBtn,busy?busyText:idle?(continuous?"开始录像":"开始值守"):(continuous?"停止并保存":"停止值守"));
+        display(album,idle?"我的片段":(continuous?"保存并回放":"停止并回放"));
     }
     private void chooseMode(boolean full) {
         if (WatchService.running) return;
@@ -100,7 +101,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         super.onCreate(state);
         Diag.init(getApplicationContext());
         CloudSync.init(getApplicationContext());
-        Diag.log("Main","open 0.8 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
+        Diag.log("Main","open 0.8.1 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
                 +" device="+Build.MANUFACTURER+" "+Build.MODEL+" hwAccel="
                 +((getApplicationInfo().flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED)!=0));
         LinearLayout root=new LinearLayout(this);
@@ -108,7 +109,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.setBackgroundColor(PAPER);
         root.setPadding(dp(16),dp(6),dp(16),dp(12));
         LinearLayout header=row();
-        header.addView(label("水水碗边相机  0.8",19,INK,true),flex(1));
+        header.addView(label("水水碗边相机  0.8.1",19,INK,true),flex(1));
         album=control("我的片段",TEAL,PALE,() -> {
             if(WatchService.running) WatchService.stop(this,true,true);
             else goAlbum();
@@ -263,8 +264,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             display(intro,"竖放手机，后摄对准水碗\n给水水走来的方向留点空间");
             String notice=WatchService.notice;
             int saved=WatchService.saved;
-            status.setTextColor(notice==null?INK:RED);
-            display(status,notice!=null?"拍摄已停止":saved>0?"保存完成":"准备拍摄");
+            boolean quietStop=notice!=null && notice.startsWith("本次没有识别到猫");
+            status.setTextColor(notice==null||quietStop?INK:RED);
+            display(status,notice!=null?(quietStop?"已停止":"拍摄已停止"):saved>0?"保存完成":"准备拍摄");
             display(numeric,saved==0?"仅存本机":"本次已存 "+saved+" 段");
             display(detail,notice!=null?notice:(saved>0?"本次已存 "+saved+" 段。点「我的片段」回放或另存。":
                     (continuous?"从开始录到停止，单段上限 1 GB。\n含声音视频，可息屏录像，通知栏可停止。":
@@ -273,17 +275,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         int vw=WatchService.videoWidth, vh=WatchService.videoHeight;
         if (vw!=videoWidth || vh!=videoHeight) { videoWidth=vw; videoHeight=vh; resizePreview(); }
+        boolean saving=WatchService.closingSaves;
         if (WatchService.previewAttached) {
             intro.setVisibility(View.GONE);
         } else {
             intro.setVisibility(View.VISIBLE);
-            display(intro,busy?"正在保存…":"正在打开后置相机…");
+            display(intro,busy?(saving?"正在保存…":"正在停止…"):"正在打开后置相机…");
         }
         if (busy) {
             status.setTextColor(INK);
-            display(status,"正在检查视频…");
+            display(status,saving?"正在检查视频…":"正在停止…");
             display(numeric,"");
-            display(detail,vw+" × "+vh+"  ·  有声  ·  正在保存片段，请稍候");
+            display(detail,vw+" × "+vh+"  ·  有声  ·  "+(saving?"正在保存片段，请稍候":"正在停止值守"));
             return;
         }
         long now=SystemClock.elapsedRealtime();
@@ -307,7 +310,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 display(status,"正在检查视频…");info="确认文件可读取后会更新片段数。";
             } else {
                 display(status,pre<Trigger.PRE_SECONDS?"预录中  "+pre+" / "+Trigger.PRE_SECONDS+" 秒":"等待水水出现");
-                info=WatchService.saved==0?"若尚未触发，手动停止会保留最近约 12 秒。":"点「保存并回放」查看已存视频。";
+                info=WatchService.saved==0?"没有识别到猫时停止不会保存片段。":"点「停止并回放」查看已存视频。";
             }
         }
         display(detail,vw+" × "+vh+"  ·  有声  ·  可息屏值守\n"+info);

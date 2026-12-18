@@ -36,7 +36,7 @@ public final class WatchService extends Service {
     private static final String TAG = "Service";
 
     // Snapshot read by MainActivity (same process).
-    static volatile boolean running, continuous, ready, active, writing, closing, previewAttached;
+    static volatile boolean running, continuous, ready, active, writing, closing, closingSaves, previewAttached;
     static volatile int saved, videoWidth = 9, videoHeight = 16, streamW, streamH;
     static volatile String notice;
     static volatile long firstFrameAt, tailLeftMs;
@@ -147,7 +147,7 @@ public final class WatchService extends Service {
         instance = this;
         continuous = cont;
         running = true;
-        closing = closingLocal = ready = active = writing = previewAttached = false;
+        closing = closingLocal = ready = active = writing = closingSaves = previewAttached = false;
         saved = 0;
         notice = null;
         firstFrameAt = 0;
@@ -242,7 +242,7 @@ public final class WatchService extends Service {
         boolean open = openAlbumWanted;
         openAlbumWanted = false;
         if (explicitStop && saved == 0 && notice == null)
-            notice = "没有可保存的视频帧。请用连续录像试拍 5 秒后再停。";
+            notice = continuous ? "没有可保存的视频帧。" : "本次没有识别到猫，未保存片段。";
         Diag.log(TAG, "closed saved=" + saved + " explicitStop=" + explicitStop
                 + " notice=" + notice + " openAlbum=" + open);
         finishSession();
@@ -257,7 +257,7 @@ public final class WatchService extends Service {
     private void finishSession() {
         main.removeCallbacks(tick);
         running = false;
-        closing = closingLocal = ready = active = writing = previewAttached = false;
+        closing = closingLocal = ready = active = writing = closingSaves = previewAttached = false;
         if (wake != null) {
             try { if (wake.isHeld()) wake.release(); } catch (RuntimeException ignored) {}
             wake = null;
@@ -274,14 +274,20 @@ public final class WatchService extends Service {
             if (pipe == null && running) finishSession();
             return;
         }
+        // In watch mode only an in-progress cat (or manual) recording is saved; stopping while
+        // idle discards the pre-roll buffer instead of turning the empty scene into a clip.
+        boolean save = saveIfEmpty && (continuous || trigger.active() || writing);
         closingLocal = true;
+        closingSaves = save;
         if (saveIfEmpty) explicitStop = true;
         if (openAlbum) openAlbumWanted = true;
         closing = true;
         ready = false;
         main.removeCallbacks(tick);
-        updateNotification("正在保存…");
-        pipe.close(saveIfEmpty);
+        Diag.log(TAG, "stop save=" + save + " active=" + trigger.active() + " writing=" + writing
+                + " saved=" + saved);
+        updateNotification(save ? "正在保存…" : "正在停止…");
+        pipe.close(save);
     }
 
     // ---------------------------------------------------------------- preview bridge
@@ -427,7 +433,8 @@ public final class WatchService extends Service {
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(this, R.drawable.bowl), "停止并保存", stopPi).build());
+                        Icon.createWithResource(this, R.drawable.bowl),
+                        continuous ? "停止并保存" : "停止值守", stopPi).build());
         return b.build();
     }
 
@@ -444,7 +451,7 @@ public final class WatchService extends Service {
     }
 
     private String notificationText() {
-        if (closing) return "正在保存…";
+        if (closing) return closingSaves ? "正在保存…" : "正在停止…";
         if (!ready) return "正在打开相机…";
         if (continuous) {
             long elapsed = firstFrameAt == 0 ? 0 : SystemClock.elapsedRealtime() - firstFrameAt;

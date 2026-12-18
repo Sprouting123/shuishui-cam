@@ -1,6 +1,15 @@
 # 水水碗边相机 · Claude Code 交接
 
-截至 2026-12-18 22:20，当前版本为 0.8（versionCode 8），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、识猫值守、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。识猫值守已完成真机模型加载、亮屏预览与息屏 YUV 两条识别路径核对，以及模拟猫置信度下的「触发 → 录制 → 结束 → 保存 → 上传」端到端验证，并用云相册真实片段离线验证猫识别效果；待水水在真实水碗场景中实测。已部署私有的云相册服务端（用户阿里云轻量服务器）。
+截至 2026-12-18 22:30，当前版本为 0.8.1（versionCode 9），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、识猫值守、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。识猫值守已完成真机模型加载、亮屏预览与息屏 YUV 两条识别路径核对，以及模拟猫置信度下的「触发 → 录制 → 结束 → 保存 → 上传」端到端验证，并用云相册真实片段离线验证猫识别效果；0.8.1 修复了无猫时点停止仍保存空镜片段的问题；待水水在真实水碗场景中实测。已部署私有的云相册服务端（用户阿里云轻量服务器）。
+
+## 0.8.1 修复：识猫值守空闲停止不再保存空镜（已真机验证）
+
+- 用户实测反馈：没有猫，点「停止并保存」仍会生成视频。查日志（22:25:12、22:26:55 两次）确认猫识别没有误触发（没有 `cat conf` 达标或 `trigger START`）；视频来自 `SAVE_AND_CLOSE` 强制保存最近约 12 秒预录的旧逻辑——`ClipRecorder` 在空闲且 `savedCount==0` 时 `SAVE_AND_CLOSE` 会置 `requested=true` 并发布预录。这是 0.1–0.7 为「停止并保存/保存并回放」保留的手动留片行为，现在与「只在识别到猫后录制」的预期冲突。
+- 修改 `WatchService.stopInternal()`：新增静态快照 `closingSaves`；`boolean save = saveIfEmpty && (continuous || trigger.active() || writing)`。连续录像行为不变；识猫值守下只有正在录制（`trigger.active()`，包括猫触发或手动留片）或尾录收尾中（`writing`）才把 `save=true` 传给 `pipe.close()`，空闲停止传 `save=false`（`ClipRecorder` 走 `CLOSE` 直接丢弃预录，不产生文件）。通知/关闭文案按 `closingSaves` 显示「正在保存…」或「正在停止…」。`pipelineClosed()` 无片停止提示改为：识猫值守「本次没有识别到猫，未保存片段。」、连续录像「没有可保存的视频帧。」。
+- 界面：识猫值守运行时主按钮「停止值守」、右上角「停止并回放」、通知栏动作「停止值守」；连续录像保持「停止并保存 / 保存并回放」。等待文案改为「没有识别到猫时停止不会保存片段。」；空闲停止后状态为中性色「已停止」（`quietStop` 判定 notice 以「本次没有识别到猫」开头），详情显示原因；不再用红色「拍摄已停止」。
+- 真机验证（2026-12-18 22:28–22:29，adb）：安装 0.8.1（versionCode 9）→ 开始识猫值守 4 秒无猫 → 点「停止值守」：日志 `stop save=false active=false writing=false saved=0`、`close saveIfEmpty=false`、`command CLOSE ... muxer=false`、无 `published`；本地片段数保持 2；界面截图确认「已停止 / 本次没有识别到猫，未保存片段。」。随后开始值守 → 点「手动留片」→ 录制中（`active=true writing=true`）点「停止值守」：`stop save=true active=true writing=true saved=0`，保存 5.9 秒片段 `Shui_20261218_222916_967_7360729308973030759.mp4` 并上传。该测试片段已从手机与服务器删除（按精确文件名删除，未动用户的 2 段片段）。
+- 备注：用户在 22:18–22:25 之间自行清空了旧的本地 67 段；云端旧 19 段也已被用户删除（服务器现仅剩用户 22:25、22:26 两次测试生成的 2 段空镜片段 `Shui_20261218_222512_825_5057272419774246941.mp4`、`Shui_20261218_222656_168_589873670080382771.mp4`，本地同样 2 段，均已自动上传；未替用户删除）。
+- 最终 APK：`ShuishuiCam.apk`，SHA-256 `1850B5AE395DC1E9E78DDBFBE968524CFA9C6A6169A12F55B7B66117FDB06819`；证书 SHA-256 仍为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。桌面测试（Avc/CatInput/Clip/Motion/Trigger）、checks、updates 测试均通过。
 
 ## 0.8 新增：识猫值守（只识别到猫才录制；核心链路已真机验证，真实片段离线验证识别）
 
@@ -98,7 +107,7 @@
 
 ## 代码与构建
 
-- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务，CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）、猫识别调度与热切换，CatDetector 封装 TensorFlow Lite 模型，CatInput 做 ARGB/YUV→RGB 预处理，Motion 管画面变化预筛，Trigger 管触发与尾录时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段；识猫阈值 30/45/60%。
+- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务（`stopInternal` 决定是否保存：识猫值守空闲停止不保存），CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）、猫识别调度与热切换，CatDetector 封装 TensorFlow Lite 模型，CatInput 做 ARGB/YUV→RGB 预处理，Motion 管画面变化预筛，Trigger 管触发与尾录时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段；识猫阈值 30/45/60%。
 - 云相册服务端在 `cloud/`，已部署到用户服务器（细节见 `.local/cloud-credentials.txt`，该文件和 `.local/deploy_key` 都不可提交）。
 - 使用 Windows PowerShell 5.1 即可（本机 PATH 里没有 pwsh 7）。JDK 17、Android 35 平台与构建工具在 `$env:TEMP\ShuishuiCam-Build-v1`；TensorFlow Lite 与模型首次构建自动下载缓存到 `$env:TEMP\ShuishuiCam-Build-v1\cat-detector-deps`（不再需要本机另有文件，联网即可）。
 
@@ -110,7 +119,7 @@ python -B -X utf8 './updates/test_update.py'
 ```
 
 - **保留 `.local/shuishui-test.p12`。** build.ps1 找不到密钥时会自动生成新密钥。不要卸载原应用或清除数据。签名证书 SHA-256 为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。不要分享 .local 文件夹或打进源码包。
-- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.8）以及 ClipsActivity 诊断页里的版本文字（0.8）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.8 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
+- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.8.1）以及 ClipsActivity 诊断页里的版本文字（0.8.1）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.8.1 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
 - checks/run.ps1 同时编译 Diag.java，checks 里的 Context/MediaFormat 桩已补齐对应方法。
 
 ## 无线更新（备用）
