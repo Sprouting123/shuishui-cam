@@ -26,7 +26,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             SUB=0xff526b65, RED=0xff9d402e, PAPER=0xfff8f7f2, WHITE=0xffffffff;
     private static final int MATCH=-1, WRAP=-2;
     private static final String[] SPECS={"灵敏","标准","抗干扰"};
-    private static final float[] THRESHOLDS={.6f,1.5f,3f};
+    private static final float[] THRESHOLDS={30f,45f,60f};   // cat confidence percent
     private final Handler main=new Handler(Looper.getMainLooper());
     private SurfaceView preview;
     private FrameLayout panel;
@@ -93,14 +93,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
     private void setThreshold() {
         sensitivity.setText(SPECS[setting]+"  ▾");
-        sensitivity.setContentDescription("切换灵敏度，当前"+SPECS[setting]);
+        sensitivity.setContentDescription("切换猫识别灵敏度，当前"+SPECS[setting]);
         WatchService.setThreshold(THRESHOLDS[setting]);
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         Diag.init(getApplicationContext());
         CloudSync.init(getApplicationContext());
-        Diag.log("Main","open 0.7 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
+        Diag.log("Main","open 0.8 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
                 +" device="+Build.MANUFACTURER+" "+Build.MODEL+" hwAccel="
                 +((getApplicationInfo().flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED)!=0));
         LinearLayout root=new LinearLayout(this);
@@ -108,7 +108,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.setBackgroundColor(PAPER);
         root.setPadding(dp(16),dp(6),dp(16),dp(12));
         LinearLayout header=row();
-        header.addView(label("水水碗边相机  0.7",19,INK,true),flex(1));
+        header.addView(label("水水碗边相机  0.8",19,INK,true),flex(1));
         album=control("我的片段",TEAL,PALE,() -> {
             if(WatchService.running) WatchService.stop(this,true,true);
             else goAlbum();
@@ -116,7 +116,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         header.addView(album);
         root.addView(header,MATCH,dp(56));
         LinearLayout modes=row();
-        watchMode=control("移动值守",WHITE,INK,()->chooseMode(false));
+        watchMode=control("识猫值守",WHITE,INK,()->chooseMode(false));
         fullMode=control("连续录像",INK,PALE,()->chooseMode(true));
         modes.addView(watchMode,flex(1));modes.addView(new View(this),dp(8),1);
         modes.addView(fullMode,flex(1));root.addView(modes);
@@ -144,7 +144,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         detail.setMinLines(2);detail.setPadding(0,dp(5),0,dp(5));root.addView(detail);
         LinearLayout opts=row();
         sensitivity=control("",INK,PALE,this::changeSensitivity);
-        setting=getPreferences(0).getInt("sensitivity",1);
+        android.content.SharedPreferences prefs=getPreferences(0);
+        setting=prefs.getInt("sensitivity",1);
+        if(!prefs.getBoolean("cat_sensitivity_v1",false)){
+            // 0.8 switches the dial from motion percentage to cat confidence; start at standard once.
+            setting=1;
+            prefs.edit().putInt("sensitivity",setting).putBoolean("cat_sensitivity_v1",true).apply();
+        }
         if(setting<0||setting>2)setting=1;
         setThreshold();
         opts.addView(sensitivity,flex(1));
@@ -262,7 +268,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             display(numeric,saved==0?"仅存本机":"本次已存 "+saved+" 段");
             display(detail,notice!=null?notice:(saved>0?"本次已存 "+saved+" 段。点「我的片段」回放或另存。":
                     (continuous?"从开始录到停止，单段上限 1 GB。\n含声音视频，可息屏录像，通知栏可停止。":
-                    "移动触发  ·  预录约 12 秒  ·  静止后再录 15 秒\n含声音视频，可息屏值守，通知栏可停止。")));
+                    "识别到猫才录制  ·  预录约 12 秒  ·  猫离开后再录 15 秒\n含声音视频，可息屏值守，通知栏可停止。")));
             return;
         }
         int vw=WatchService.videoWidth, vh=WatchService.videoHeight;
@@ -296,7 +302,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (trig) {
                 long tail=WatchService.tailLeftMs;
                 display(status,WatchService.writing?"正在录制  ·  "+((tail+999)/1000)+" 秒":"等待视频帧…");
-                info=WatchService.writing?"静止 15 秒自动保存，移动会重置倒计时。可息屏值守。":"已触发，正在等待可写入的视频。";
+                info=WatchService.writing?"识别到猫时持续录制，猫离开 15 秒后自动保存。":"识别到猫，正在等待可写入的视频。";
             } else if (WatchService.writing) {
                 display(status,"正在检查视频…");info="确认文件可读取后会更新片段数。";
             } else {

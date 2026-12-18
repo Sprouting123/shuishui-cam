@@ -44,6 +44,7 @@ final class Diag {
 
     static synchronized void log(String tag, String message) {
         String line = CLOCK.format(new Date()) + " [" + tag + "] " + message;
+        try { android.util.Log.i("Shui-Diag", line); } catch (RuntimeException ignored) {}
         LINES.addLast(line);
         while (LINES.size() > MAX_LINES) LINES.removeFirst();
         if (file == null) return;

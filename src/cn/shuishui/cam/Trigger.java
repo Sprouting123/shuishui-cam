@@ -7,7 +7,7 @@ final class Trigger {
     enum Action { NONE, START, END, SPLIT }
     private long lastMotion, start, candidate = -10000;
     private boolean active;
-    float threshold = 1.5f;
+    float threshold = 45f;
     boolean active() { return active; }
     long tailLeft(long now) { return Math.max(0L, TAIL - (now - lastMotion)); }
     void reset() { active = false; candidate = -10000; }

@@ -24,20 +24,27 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** Camera2 session for one recording run. The preview SurfaceView is optional: while the screen
- * is off the camera feeds only the encoder plus a small YUV reader used for motion detection. */
+ * is off the camera feeds only the encoder plus a small YUV reader used for cat detection. */
 final class CameraPipe {
     interface Events {
         void configurePreview(int w, int h, int rotation);
         void ready();
         void motion(float score);
+        void cat(float confidence, int latencyMs);
         void writing();
         void failed(String message);
         void saved(String path);
         void closed();
     }
     private static final int MOTION_W = 128, MOTION_H = 128;
+    // Detection schedule: frequent while recording, quicker to confirm a possible cat, sparse when idle.
+    private static final float MOTION_GATE = 0.35f, QUICK_CONF = 0.22f;
+    private static final long DETECT_ACTIVE_MS = 420, DETECT_QUICK_MS = 150,
+            DETECT_MOTION_MS = 350, DETECT_IDLE_MS = 2500, QUICK_WINDOW_MS = 1500;
 
     private final Context context;
     private final Events events;
@@ -45,6 +52,16 @@ final class CameraPipe {
     private final Handler handler;
     private final HandlerThread analyzeThread = new HandlerThread("Shui-Analyze");
     private final Handler analyzeHandler;
+    private final HandlerThread detectThread = new HandlerThread("Shui-Detect");
+    private final Handler detectHandler;
+    private final Object detectLock = new Object();
+    private volatile CatDetector detector;
+    private boolean detectBusy;
+    private long lastDetectAt, quickUntil, lastSlowLogAt;
+    private volatile boolean recordingActive;
+    private byte[] readerRgb;
+    private int detectErrors;
+    private boolean firstInferLogged;
     private CameraDevice camera;
     private CameraCaptureSession session;
     private CameraCharacteristics info;
@@ -73,6 +90,8 @@ final class CameraPipe {
         handler = new Handler(thread.getLooper());
         analyzeThread.start();
         analyzeHandler = new Handler(analyzeThread.getLooper());
+        detectThread.start();
+        detectHandler = new Handler(detectThread.getLooper());
     }
 
     void prepare(int displayDegrees) {
@@ -121,6 +140,7 @@ final class CameraPipe {
     void mark(Trigger.Action action) {
         if (action == Trigger.Action.NONE) return;
         handler.post(() -> {
+            recordingActive = action != Trigger.Action.END;
             if (recorder == null) return;
             if (action != Trigger.Action.START) recorder.end();
             if (action != Trigger.Action.END) recorder.begin();
@@ -148,6 +168,13 @@ final class CameraPipe {
             try { if (motionReader != null) motionReader.close(); } catch (Exception ignored) {}
             motionReader = null;
             analyzeThread.quitSafely();
+            detectHandler.removeCallbacksAndMessages(null);
+            detectHandler.post(() -> {
+                CatDetector d = detector;
+                detector = null;
+                if (d != null) try { d.close(); } catch (RuntimeException ignored) {}
+            });
+            detectThread.quitSafely();
             if (recorder != null) recorder.close(saveOnStop);
             recorder = null;
             thread.quitSafely();
@@ -213,6 +240,8 @@ final class CameraPipe {
                 direct=new DirectRecorder(context,listener);
                 video=direct.prepare(size.getWidth(),size.getHeight(),30,rotation);
             } else {
+                openDetector();
+                if (stopping) return;
                 if (motionSize != null) {
                     try {
                         motionReader = ImageReader.newInstance(motionSize.getWidth(), motionSize.getHeight(),
@@ -312,6 +341,106 @@ final class CameraPipe {
         } catch (Exception e) { fail("无法建立预览，请重试",e); }
     }
 
+    // ---------------------------------------------------------------- cat detection
+
+    /** Loads the TFLite model on the detector thread and waits for it (called once per watch session). */
+    private void openDetector() {
+        final CatDetector[] opened = new CatDetector[1];
+        final Throwable[] error = new Throwable[1];
+        final CountDownLatch latch = new CountDownLatch(1);
+        boolean posted = detectHandler.post(() -> {
+            try {
+                opened[0] = CatDetector.open(context);
+            } catch (Throwable t) {
+                error[0] = t;
+            } finally {
+                latch.countDown();
+            }
+        });
+        if (!posted) {
+            error[0] = new IllegalStateException("detect thread unavailable");
+        } else {
+            try {
+                if (!latch.await(15, TimeUnit.SECONDS)) {
+                    error[0] = new IllegalStateException("model load timeout");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                error[0] = e;
+            }
+        }
+        if (error[0] != null || opened[0] == null) {
+            Diag.log("Cat", "model load failed: " + error[0]);
+            fail("猫识别模型加载失败，请重新安装应用", null);
+            return;
+        }
+        detector = opened[0];
+        Diag.log("Cat", "model ready input=" + detector.width() + "x" + detector.height()
+                + " detections=" + detector.maxDetections());
+    }
+
+    private boolean beginDetect(long now, float motionScore) {
+        synchronized (detectLock) {
+            if (detector == null || detectBusy || stopping || done) return false;
+            boolean due;
+            if (recordingActive) {
+                due = now - lastDetectAt >= DETECT_ACTIVE_MS;
+            } else if (now < quickUntil) {
+                due = now - lastDetectAt >= DETECT_QUICK_MS;
+            } else if (motionScore >= MOTION_GATE) {
+                due = now - lastDetectAt >= DETECT_MOTION_MS;
+            } else {
+                due = now - lastDetectAt >= DETECT_IDLE_MS;
+            }
+            if (!due) return false;
+            detectBusy = true;
+            lastDetectAt = now;
+            return true;
+        }
+    }
+
+    private void abortDetect() {
+        synchronized (detectLock) { detectBusy = false; }
+    }
+
+    private void postDetect(final CatDetector d, final byte[] rgb) {
+        boolean posted = detectHandler.post(() -> runDetect(d, rgb));
+        if (!posted) abortDetect();
+    }
+
+    private void runDetect(CatDetector d, byte[] rgb) {
+        if (stopping) { abortDetect(); return; }
+        long t0 = SystemClock.elapsedRealtime();
+        float conf;
+        try {
+            conf = d.detect(rgb);
+            detectErrors = 0;
+        } catch (RuntimeException e) {
+            abortDetect();
+            detectErrors++;
+            Diag.log("Cat", "inference failed (" + detectErrors + "): " + e);
+            if (detectErrors >= 3 && !stopping) {
+                events.failed("猫识别运行出错，请重新开始值守");
+            }
+            return;
+        }
+        long t1 = SystemClock.elapsedRealtime();
+        synchronized (detectLock) {
+            detectBusy = false;
+            if (conf >= QUICK_CONF) quickUntil = t1 + QUICK_WINDOW_MS;
+        }
+        if (stopping) return;
+        long ms = t1 - t0;
+        if (!firstInferLogged) {
+            firstInferLogged = true;
+            Diag.log("Cat", "first inference " + ms + "ms");
+        } else if (ms > 500 && t1 - lastSlowLogAt > 10000) {
+            lastSlowLogAt = t1;
+            Diag.log("Cat", "slow inference " + ms + "ms");
+        }
+        events.cat(conf, (int) ms);
+    }
+
     /** Y-plane analysis while the preview is not attached (screen off / app in background). */
     private void onReaderImage(ImageReader reader) {
         Image img = null;
@@ -330,6 +459,22 @@ final class CameraPipe {
             float score;
             synchronized (motion) { score = motion.update(luma, w, h, stride, 1); }
             events.motion(score);
+            CatDetector d = detector;
+            if (d != null && planes.length >= 3 && beginDetect(now, score)) {
+                try {
+                    int size = d.width() * d.height() * 3;
+                    if (readerRgb == null || readerRgb.length != size) readerRgb = new byte[size];
+                    Image.Plane up = planes[1], vp = planes[2];
+                    CatInput.rgbFromYuv(planes[0].getBuffer(), planes[0].getRowStride(), planes[0].getPixelStride(),
+                            up.getBuffer(), up.getRowStride(), up.getPixelStride(),
+                            vp.getBuffer(), vp.getRowStride(), vp.getPixelStride(),
+                            w, h, rotation, d.width(), d.height(), readerRgb);
+                    postDetect(d, readerRgb);
+                } catch (RuntimeException e) {
+                    abortDetect();
+                    Diag.log("Cat", "frame convert failed: " + e);
+                }
+            }
         } catch (RuntimeException e) {
             // ignore a malformed frame
         } finally {
@@ -345,11 +490,23 @@ final class CameraPipe {
 
     /** Preview analysis while the SurfaceView is visible: one copy in flight, all work on the camera thread. */
     private final class Analyze implements Runnable {
-        final int w=MOTION_W, h=MOTION_H;
-        final Bitmap tiny=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
-        final int[] pixels=new int[w*h];
-        final ByteBuffer luma=ByteBuffer.allocate(w*h);
+        Bitmap bitmap;
+        int[] pixels;
+        ByteBuffer luma;
+        byte[] rgb;
+        int w, h;
         boolean copyFailed;
+
+        private void ensure(int cw, int ch) {
+            if (bitmap != null && w == cw && h == ch) return;
+            w = cw;
+            h = ch;
+            bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            pixels = new int[w * h];
+            luma = ByteBuffer.allocate(w * h);
+            rgb = null;
+        }
+
         @Override public void run() {
             SurfaceView view = previewView;
             Surface surface = preview;
@@ -357,12 +514,14 @@ final class CameraPipe {
                 analyzeRunning = false;
                 return;
             }
+            CatDetector det = detector;
+            ensure(det != null ? det.width() : MOTION_W, det != null ? det.height() : MOTION_H);
             try {
-                PixelCopy.request(view,tiny,result -> {
+                PixelCopy.request(view,bitmap,result -> {
                     if (stopping || done || previewView != view) { analyzeRunning = false; return; }
                     if (result==PixelCopy.SUCCESS){
                         if(copyFailed){copyFailed=false;Diag.log("Camera","PixelCopy ok again");}
-                        tiny.getPixels(pixels,0,w,0,0,w,h);
+                        bitmap.getPixels(pixels,0,w,0,0,w,h);
                         for(int i=0;i<pixels.length;i++){
                             int c=pixels[i];
                             luma.put(i,(byte)((((c>>16)&255)*77+((c>>8)&255)*150+(c&255)*29)>>8));
@@ -370,6 +529,17 @@ final class CameraPipe {
                         float score;
                         synchronized (motion) { score = motion.update(luma,w,h,w,1); }
                         events.motion(score);
+                        CatDetector d = detector;
+                        if (d != null && beginDetect(SystemClock.elapsedRealtime(), score)) {
+                            try {
+                                if (rgb == null || rgb.length != w * h * 3) rgb = new byte[w * h * 3];
+                                CatInput.rgbFromArgb(pixels, w, h, w, h, rgb);
+                                postDetect(d, rgb);
+                            } catch (RuntimeException e) {
+                                abortDetect();
+                                Diag.log("Cat", "frame convert failed: " + e);
+                            }
+                        }
                     } else if(!copyFailed){
                         copyFailed=true;
                         Diag.log("Camera","PixelCopy failed result="+result);

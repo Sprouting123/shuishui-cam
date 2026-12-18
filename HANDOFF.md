@@ -1,6 +1,30 @@
 # 水水碗边相机 · Claude Code 交接
 
-截至 2026-12-18 21:48，当前版本为 0.7（versionCode 7），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、移动值守自动触发与保存（均带 AAC 声音）、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。已部署私有的云相册服务端（用户阿里云轻量服务器）。下一步是在真实水碗场景中试拍和调参。
+截至 2026-12-18 22:20，当前版本为 0.8（versionCode 8），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、识猫值守、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。识猫值守已完成真机模型加载、亮屏预览与息屏 YUV 两条识别路径核对，以及模拟猫置信度下的「触发 → 录制 → 结束 → 保存 → 上传」端到端验证，并用云相册真实片段离线验证猫识别效果；待水水在真实水碗场景中实测。已部署私有的云相册服务端（用户阿里云轻量服务器）。
+
+## 0.8 新增：识猫值守（只识别到猫才录制；核心链路已真机验证，真实片段离线验证识别）
+
+- 目标：0.7 及以前任何画面变化（光影、水波、人走过）都会触发录制。0.8 改为内置目标检测，只有 COCO 类别 `cat`（标签索引 16）置信度达标才触发/维持录制；普通移动只作为是否立刻跑识别的预筛，不再直接触发。
+- 依赖与构建：`build.ps1` 首次运行时下载并 SHA-256 校验到 `$Base/cat-detector-deps`：
+  - `tensorflow-lite-2.14.0.aar`（Maven Central，`709db81fbfba461b1ed27e9c1e83817c2d7cc60469074eaa36c88fb8dbea4886`）
+  - `tensorflow-lite-api-2.14.0.aar`（`1d1ffffe9d15969882c856249a3018ccd2199319e195a63b7b58699fc8cb836f`）
+  - `efficientdet_lite0_metadata_1.tflite`（`download.tensorflow.org/models/tflite/task_library/object_detection/android/lite-model_efficientdet_lite0_detection_metadata_1.tflite`，`2e04c53bfeac0ac2a30c057c7e2a777594ce39baaac35a92f74fb1e8c4fc4e0b`）
+  - 从两个 AAR 取 `classes.jar` 做 javac 类路径与 d8 的额外输入；把 `classes.jar` 的 `lib/arm64-v8a`、`lib/armeabi-v7a` 下 `libtensorflowlite_jni.so` 和模型 `assets/cat_model.tflite` 用 `jar uf` 打进 APK（APK 从 74 KB 增至 6.34 MB）。Manifest 显式 `android:extractNativeLibs="true"`。构建脚本仍支持项目根目录临时 `assets/` 目录（曾用于放入临时自检图片，已删除）。
+- 模型与推理：`CatDetector.java`（`CatDetector.open` 读 asset 到直接 ByteBuffer，`Interpreter.Options().setNumThreads(2).setUseXNNPACK(true)`，校验输入 `[1,320,320,3]` UINT8、4 个输出 `[1,25,4]`/`[1,25]`/`[1,25]`/`[1]`，取类别索引 16 的最高分返回 0..1）。**踩坑**：TFLite 2.14 Java 的 `interpreter.run(input, map)` 会把 Map 当成单个输出导致 `cannot resolve DataType of java.util.HashMap`；改用 `runForMultipleInputsOutputs(new Object[]{input}, outputs)` 后正常。模型输入为 uint8 RGB 0..255（模型量化参数 0.0078125/127 内部映射到约 [-1,1]），**按训练/验证方式直接整幅拉伸到 320×320（不做 letterbox）**——实测 letterbox 会让部分碗边画面被识别成 dog（cat 0.02–0.08），拉伸则稳定 0.57–0.80。标签表 `labels.txt` 无背景行：0=person … 15=bird, 16=cat, 17=dog。
+- 像素输入：`CatInput.java`（纯 Java，桌面单测 `CatInputTest`）：`rgbFromArgb` 把 PixelCopy 的 320×320 ARGB 转 RGB；`rgbFromYuv` 把 YUV_420_888 按 `rotation` 顺时针转正（90/270 交换宽高，rx=uy, ry=rawH-1-ux 等）、Y 双线性、UV 最近邻、BT.601 有限范围转 RGB，再拉伸到 320×320。
+- `CameraPipe`：仅非连续模式在 `configure()` 里通过 detect 线程 `CatDetector.open()` 加载（15 秒门闩等待，失败则 `fail("猫识别模型加载失败…")`）；新增专用 `HandlerThread("Shui-Detect")`，检测状态用 `detectLock` 保护（`detectBusy`/`lastDetectAt`/`quickUntil`/`recordingActive`）；`mark()` 维护 `recordingActive`。调度 `beginDetect()`：录制中每 ≥420ms；`quickUntil` 窗口（上次 conf ≥0.22 后 1.5 秒）每 ≥150ms；空闲且 Motion ≥0.35% 每 ≥350ms；否则每 ≥2500ms 心跳。单帧检测失败日志，连续 3 次 `events.failed("猫识别运行出错…")`。`release()` 先清空 detect 队列，再向 detect 线程 post `detector.close()` 后 `quitSafely()`；`runDetect` 入口检查 `stopping`，避免关闭后使用 interpreter。预览路径：`Analyze` 改为按模型尺寸动态分配 320×320 ARGB 位图（连续模式仍 128×128），PixelCopy 成功后同一 `pixels` 同时算 luma（Motion）与 `CatInput.rgbFromArgb`；息屏/后台 `onReaderImage` 保持原 luma 喂 Motion，另取 planes[1]/[2] 调 `rgbFromYuv`。事件新增 `cat(conf, latencyMs)`。
+- `WatchService`：`threshold` 默认 45f（百分比）；`Trigger.threshold` 默认也改 45f（测试里显式设置）。`checkMotion()` 只更新 `lastChecked/firstFrameAt`，不再调用 Trigger。新增 `checkCat(conf, ms)`：记录节流日志（`[Service] cat conf=0.72 84ms (above)`，约 1.2 秒最多一条，conf≥0.2 或变化≥0.2 或越过阈值时打）；保留启动前 2 秒稳定期；把 `conf*100` 交给 `Trigger.sample`；触发时日志 `trigger START/END/SPLIT cat=…` 并 `apply()`。`Trigger` 语义未改：空闲时 ≥阈值需 650ms 内两次（≥2×阈值单帧）；录制中 ≥0.45×阈值（标准档 20.25%）重置 15 秒尾录；120 秒 SPLIT 不变。手动留片仍 `trigger.sample(now, 0, true)`。通知标题「识猫值守」，看门狗提示改为「无法读取检测画面」。
+- UI：`MainActivity` 标题/日志 0.8，模式按钮「识猫值守」，说明「识别到猫才录制 · 预录约 12 秒 · 猫离开后再录 15 秒」，录制中说明「识别到猫时持续录制，猫离开 15 秒后自动保存。」灵敏度 `THRESHOLDS={30f,45f,60f}`（旧 `{0.6,1.5,3}` 语义已换）；首次 0.8 启动用 SharedPreferences 标记 `cat_sensitivity_v1` 把旧档位重置为 1（标准）一次。`ClipsActivity` 版本文字/诊断头 0.8。`Diag.log` 同步写 `android.util.Log.i("Shui-Diag", line)`。
+- 真机验证（2026-12-18 22:03–22:17）：
+  - 临时自检（`--ez shui_selftest true`，已删）：模型 input=320x320 det=25；`selftest_cat.jpg` → 0.758（162/140/140ms）；`selftest_dog.jpg` → 猫 0.137（142ms）。
+  - 临时模拟触发（`--ez shui_fakecat true`，已删）：息屏 reader 路径实时检测空镜 `first inference 52ms`、`cat conf=0.00 77ms`；模拟 conf 0.80 每 300ms 注入 18 次 → 触发 START（当时旧偏好为灵敏 30%，80% ≥ 2×30 单帧触发）→ 录制 → 模拟停止 15 秒后 END → 发布 11.97 MB（20.07 秒）片段 → 自动上传服务器（临时片段 `Shui_20261218_220426_550_7588800286714186443.mp4`，id `56d6b17ff8009d6f`，测完已从手机和服务器删除，服务器回到 19 条、手机 67 条）。
+  - `dumpRgb` 临时导出两条路径实际喂给模型的 320×320 帧（已删）：亮屏 PixelCopy 帧与息屏 YUV 帧均方向正确、颜色正常、与预览画面一致。
+  - 最终 0.8 APK（无临时钩子）安装后亮屏值守 12 秒：`preview=true reader=false`、`model ready input=320x320 detections=25`、`first inference 49ms`、无触发、无错误；截图确认标题 0.8、识猫值守、标准档、界面排版正常。后台（回桌面）切换 reader=true，回前台恢复 preview=true。
+  - 最终 APK：`ShuishuiCam.apk`，SHA-256 `388F068E4ED4ADCD2F13CEEFE61F15931DE15A8F36BF704970EB8B7462B6F26D`。
+- 真实数据离线验证（本机用 `ai-edge-litert` Python + OpenCV 跑同一模型，临时目录已清理，未入库）：从云相册下载 19 段真实片段共 489 MB。3 段拍到水水在碗边（`1854d294…`、`291c06d1…`、`d75ff3d9…`）：每 0.5 秒采样，猫置信度稳定 0.57–0.80（`1854d294` 15.0–50.5s 出现，中间 44s 附近约 2 秒掉到 0.16/0.06；`291c06d1` 12.1–36.7s；`d75ff3d9` 20.0–54.0s，极近模糊 0.57–0.72）。空碗/无人片段几乎全为 0.00（个别 0.066）；猫走远只剩腿的画面 0.23–0.31（如 `6f50d4ca` 0.26–0.31、`b3d5485c` 0.31），标准档 45% 不触发，灵敏 30% 需连续两帧才可能触发。YUV 640×480 旋转/颜色模拟与拉伸输入都复测了分数一致（约 0.65–0.72）。
+- 临时测试代码已全部移除（`CatSelfTest.java`、`assets/selftest_*.jpg`、`shui_selftest`/`shui_fakecat` 钩子、`fakeCat`、`dumpRgb`）；`grep TEMP\|fakeCat\|selftest` 无残留。`checks/android/util/Log.java` 补了 `i(String,String)` 桩，供 `checks/run.ps1` 编译 Diag.java。
+- 桌面测试全部通过：`build.ps1` 内 AvcTest / CatInputTest / ClipTest / MotionTest / TriggerTest，`checks/run.ps1` 8 项回归，`updates/test_update.py` 2 项；`ShuishuiCam-source.zip` 已刷新为 0.8 快照（48 个文件）。
+- 待用户真实场景确认：水水走到碗边喝水时真机触发是否及时（应在一秒内开始录制）；如漏检/误触发，可调整 `WatchService/MainActivity` 的 `{30f,45f,60f}` 档位，或 `CameraPipe` 的 `DETECT_*` 频率、`QUICK_CONF=0.22f`、`MOTION_GATE=0.35f`。若长时间无猫画面被误识别（如 0.2–0.3 的弱分数），可提高标准/抗干扰阈值或要求多帧连续确认。
 
 ## 0.7 新增：批量删除（已真机验证）
 
@@ -29,7 +53,7 @@
 - 用户想做不露脸的抖音账号，记录灰白美短「水水」喝水、叼纸巾到水碗里放下就走的过程。手机固定竖拍，必须拍全进场、放下、离开。用手模拟试拍，不要放头绳等小物件诱导猫。
 - 设备为 Redmi K20 Pro（代号 raphael），Android 9（API 28），MIUI V10。电脑 Windows，同一家庭局域网。项目目录即本仓库根目录。
 - **用户铁律（已存入持久记忆）**：adb 只用于调试 `cn.shuishui.cam` 应用本身（界面、截图、logcat、本应用自己的片段/诊断文件），不得查看、修改、导出或删除手机里的其他任何数据，不改系统设置。查询文件时只查应用自己的路径（如 `/sdcard/Android/data/cn.shuishui.cam/files/Movies/`、应用导出的 `/sdcard/Download/Shui_*`）。
-- 纯 Java 8、原生 Android API，minSdk 26、targetSdk 35，无 Gradle。包名 `cn.shuishui.cam`。申请相机与麦克风权限，带环境声音、无网络、前台运行，锁屏或离开会停止。没有猫或纸巾识别。
+- 纯 Java 8、原生 Android API，minSdk 26、targetSdk 35，无 Gradle。包名 `cn.shuishui.cam`。申请相机与麦克风权限，带环境声音；0.5 起可配置自建云相册上传；0.6 起为前台服务息屏值守；0.8 起内置 TensorFlow Lite 猫识别（仅识别「猫」类别，不识别纸巾）。
 
 ## 0.4 新增：录制声音（已真机验证）
 
@@ -61,22 +85,22 @@
 - 手机上已开启（用户操作）：「USB 调试」「USB安装」「USB调试（安全设置）」。三者缺一不可：没有「USB安装」会 `INSTALL_FAILED_USER_RESTRICTED`；没有「USB调试（安全设置）」时 `adb shell input tap` 退出码 137，无法模拟点击。
 - 该机锁屏后 MIUI 会断开 adb（设备变 offline/消失），解锁/拔插数据线后恢复；调试时保持亮屏。曾提议 `adb shell svc power stayon usb`（需用户同意，尚未执行）。
 - 常用：`adb install -r ShuishuiCam.apk`、`adb shell am start -n cn.shuishui.cam/.MainActivity`、`adb exec-out screencap -p > x.png`、`adb shell input tap X Y`、`adb shell input keyevent 4`（返回）、`adb shell dumpsys activity top`（含当前界面每个 View 的实际坐标，uiautomator 有时返回 null root，dumpsys 更可靠）、`adb logcat -d | grep Shui-`。
-- 屏幕 1080×2340，底部是手势导航；主界面常用坐标：我的片段(926,190)、移动值守(286,330)、连续录像(791,317)、开始/停止(540,2230)、手动留片(868,2075)；回放页：返回/全部片段(190,200)、诊断(947,201)、第一条片段(400,660)、另存为(540,2230)。
+- 屏幕 1080×2340，底部是手势导航；主界面常用坐标：我的片段(926,190)、识猫值守(286,330)（原移动值守）、连续录像(791,317)、开始/停止(540,2230)、手动留片(868,2075)；回放页：返回/全部片段(190,200)、诊断(947,201)、第一条片段(400,660)、另存为(540,2230)。调试 0.8 时可看 `adb logcat -d -s Shui-Diag:I`（Diag 同步写 logcat）。
 - 注意 Git Bash 会把 `/sdcard/...` 参数当路径转换，用 `MSYS_NO_PATHCONV=1`（或 PowerShell）。
 - 拉取片段到电脑检查：`adb pull /sdcard/Android/data/cn.shuishui.cam/files/Movies/Shui_xxx.mp4 <临时目录>`；MediaMuxer 以 `-I` 选项启动的 python 解析 MP4 box 即可看时长/帧数/旋转矩阵。
 
 ## 下一步（待做）
 
-1. 让用户在真实水碗场景试拍：手伸入触发、15 秒静止自动保存、回放包含进入前预录和离开后画面；记录触发延时。若误触多/漏拍，调整「标准/灵敏/抗干扰」档位或 Motion/Trigger 参数。
-2. 静止水碗场景 15–30 分钟：误触次数、机身温度。画面避开 TV/风扇/窗帘等动态背景。
-3. 可选：测试「手动留片」、忙碌时 2 分钟分段（SPLIT）、缩小时长/分段、导出后系统播放器方向、锁屏/来电停止、剩余空间不足等边界。
+1. 让用户在真实水碗场景让水水实测 0.8 识猫值守：手/物体/光影变化不应触发；水水走到碗边喝水应自动开始录制（目标 1 秒内），离开约 15 秒后保存；回放确认包含进入前预录和离开后画面；记录触发置信度（诊断里 `cat conf=…`）。若误触发多/漏拍，调整「标准/灵敏/抗干扰」档位（30/45/60）或 CameraPipe 的检测调度参数。
+2. 静止水碗场景 15–30 分钟：确认零误触发和机身温度（识别 + 编码比 0.7 之前的纯预录稍耗电）。
+3. 可选：测试「手动留片」、忙碌时 2 分钟分段（SPLIT）、连续录像仍不加载模型、导出后系统播放器方向、锁屏/来电停止、剩余空间不足等边界。
 4. 若用户还要无线更新，再按「无线更新」一节重启服务并取得当次防火墙放行授权（上次已过期，检查 `.local/share-session.txt`）。
 
 ## 代码与构建
 
-- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务，CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）与热切换，Motion 与 Trigger 管移动检测和时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段。
+- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务，CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）、猫识别调度与热切换，CatDetector 封装 TensorFlow Lite 模型，CatInput 做 ARGB/YUV→RGB 预处理，Motion 管画面变化预筛，Trigger 管触发与尾录时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段；识猫阈值 30/45/60%。
 - 云相册服务端在 `cloud/`，已部署到用户服务器（细节见 `.local/cloud-credentials.txt`，该文件和 `.local/deploy_key` 都不可提交）。
-- 使用 Windows PowerShell 5.1 即可（本机 PATH 里没有 pwsh 7）。JDK 17、Android 35 平台与构建工具在 `$env:TEMP\ShuishuiCam-Build-v1`。
+- 使用 Windows PowerShell 5.1 即可（本机 PATH 里没有 pwsh 7）。JDK 17、Android 35 平台与构建工具在 `$env:TEMP\ShuishuiCam-Build-v1`；TensorFlow Lite 与模型首次构建自动下载缓存到 `$env:TEMP\ShuishuiCam-Build-v1\cat-detector-deps`（不再需要本机另有文件，联网即可）。
 
 ```powershell
 Set-Location -LiteralPath '<项目目录>'
@@ -86,7 +110,7 @@ python -B -X utf8 './updates/test_update.py'
 ```
 
 - **保留 `.local/shuishui-test.p12`。** build.ps1 找不到密钥时会自动生成新密钥。不要卸载原应用或清除数据。签名证书 SHA-256 为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。不要分享 .local 文件夹或打进源码包。
-- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.7）以及 ClipsActivity 诊断页里的版本文字（0.7）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.7 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
+- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.8）以及 ClipsActivity 诊断页里的版本文字（0.8）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.8 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
 - checks/run.ps1 同时编译 Diag.java，checks 里的 Context/MediaFormat 桩已补齐对应方法。
 
 ## 无线更新（备用）

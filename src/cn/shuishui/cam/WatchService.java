@@ -24,7 +24,7 @@ import android.view.WindowManager;
 import java.io.File;
 import java.util.Locale;
 
-/** Foreground service that owns the camera, recorder and motion trigger. It keeps running when
+/** Foreground service that owns the camera, recorder and cat trigger. It keeps running when
  * the screen turns off or the activity goes to the background, like a small security camera. */
 public final class WatchService extends Service {
     static final String ACTION_START = "cn.shuishui.cam.action.START";
@@ -40,7 +40,7 @@ public final class WatchService extends Service {
     static volatile int saved, videoWidth = 9, videoHeight = 16, streamW, streamH;
     static volatile String notice;
     static volatile long firstFrameAt, tailLeftMs;
-    static volatile float threshold = 1.5f;
+    static volatile float threshold = 45f;   // cat confidence percent: 30 sensitive, 45 standard, 60 strict
 
     private static volatile WatchService instance;
     private static volatile SurfaceView previewView;
@@ -50,6 +50,9 @@ public final class WatchService extends Service {
     private CameraPipe pipe;
     private boolean explicitStop, openAlbumWanted, closingLocal;
     private long opened, lastChecked, lastStorage, lastNotifAt;
+    private long lastCatLogAt;
+    private float lastCatLogged;
+    private boolean catLoggedAbove;
     private String lastNotifText = "";
     private PowerManager.WakeLock wake;
 
@@ -155,6 +158,9 @@ public final class WatchService extends Service {
         explicitStop = openAlbumWanted = false;
         lastChecked = 0;
         lastNotifText = "";
+        lastCatLogAt = 0;
+        lastCatLogged = 0f;
+        catLoggedAbove = false;
         trigger.reset();
         trigger.threshold = threshold;
         createChannel();
@@ -188,6 +194,9 @@ public final class WatchService extends Service {
                 });
             }
             @Override public void motion(float score) { main.post(() -> checkMotion(score)); }
+            @Override public void cat(float confidence, int latencyMs) {
+                main.post(() -> checkCat(confidence, latencyMs));
+            }
             @Override public void writing() {
                 main.post(() -> {
                     if (ready && !closingLocal) { writing = true; updateNotification(false); }
@@ -312,14 +321,33 @@ public final class WatchService extends Service {
         if (!ready || closingLocal || continuous) return;
         lastChecked = now;
         if (firstFrameAt == 0) firstFrameAt = now;
-        if (now - firstFrameAt >= 2000 || trigger.active()) {
-            Trigger.Action a = trigger.sample(now, score, false);
-            if (trigger.active()) tailLeftMs = trigger.tailLeft(now);
-            if (a != Trigger.Action.NONE) {
-                Diag.log(TAG, "trigger " + a + " score=" + String.format(Locale.US, "%.2f", score));
-                apply(a);
-                updateNotification(false);
-            }
+    }
+
+    /** Each completed detector run reports the highest cat confidence (0..1). Recording only
+     * starts while a cat is recognised; ordinary movement and light changes no longer trigger. */
+    private void checkCat(float confidence, int latencyMs) {
+        long now = SystemClock.elapsedRealtime();
+        if (!ready || closingLocal || continuous) return;
+        if (firstFrameAt == 0) firstFrameAt = now;
+        float conf = Math.max(0f, Math.min(1f, confidence));
+        float percent = conf * 100f;
+        boolean above = percent >= threshold;
+        if (now - lastCatLogAt >= 1200
+                && (conf >= 0.2f || Math.abs(conf - lastCatLogged) >= 0.2f || above != catLoggedAbove)) {
+            lastCatLogAt = now;
+            lastCatLogged = conf;
+            catLoggedAbove = above;
+            Diag.log(TAG, String.format(Locale.US, "cat conf=%.2f %dms%s", conf, latencyMs,
+                    above ? " (above)" : ""));
+        }
+        if (now - firstFrameAt < 2000 && !trigger.active()) return;
+        Trigger.Action a = trigger.sample(now, percent, false);
+        if (trigger.active()) tailLeftMs = trigger.tailLeft(now);
+        if (a != Trigger.Action.NONE) {
+            Diag.log(TAG, "trigger " + a + " cat=" + String.format(Locale.US, "%.2f", conf)
+                    + " ms=" + latencyMs);
+            apply(a);
+            updateNotification(false);
         }
     }
 
@@ -328,7 +356,7 @@ public final class WatchService extends Service {
             if (closingLocal || pipe == null) return;
             long now = SystemClock.elapsedRealtime();
             if ((!continuous || !ready) && now - (lastChecked > 0 ? lastChecked : opened) > 15000) {
-                stopInternal(ready ? "无法读取移动检测画面，请试连续录像。" : "相机未能启动，请重试或切换拍摄模式。",
+                stopInternal(ready ? "无法读取检测画面，请试连续录像。" : "相机未能启动，请重试或切换拍摄模式。",
                         false, false);
                 return;
             }
@@ -392,7 +420,7 @@ public final class WatchService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
         b.setSmallIcon(R.drawable.bowl)
-                .setContentTitle("水水碗边相机 · " + (continuous ? "连续录像" : "移动值守"))
+                .setContentTitle("水水碗边相机 · " + (continuous ? "连续录像" : "识猫值守"))
                 .setContentText(text)
                 .setContentIntent(content)
                 .setOngoing(true)
