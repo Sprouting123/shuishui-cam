@@ -1,6 +1,16 @@
 # 水水碗边相机 · Claude Code 交接
 
-截至 2026-12-18 22:30，当前版本为 0.8.1（versionCode 9），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、识猫值守、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。识猫值守已完成真机模型加载、亮屏预览与息屏 YUV 两条识别路径核对，以及模拟猫置信度下的「触发 → 录制 → 结束 → 保存 → 上传」端到端验证，并用云相册真实片段离线验证猫识别效果；0.8.1 修复了无猫时点停止仍保存空镜片段的问题；待水水在真实水碗场景中实测。已部署私有的云相册服务端（用户阿里云轻量服务器）。
+截至 2026-12-19 11:15，当前版本为 0.9（versionCode 10），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、识猫值守、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。识猫值守已完成真机模型加载、亮屏预览与息屏 YUV 两条识别路径核对，以及模拟猫置信度下的「触发 → 录制 → 结束 → 保存 → 上传」端到端验证，并用云相册真实片段离线验证猫识别效果；0.8.1 修复了无猫时点停止仍保存空镜片段的问题；0.9 云相册网页新增手机电量与充电状态显示并已真机上报验证。已部署私有的云相册服务端（用户阿里云轻量服务器）。
+
+## 0.9 新增：网页显示手机电量（已真机与线上验证）
+
+- 需求：用户在云相册网页上看到手机电量。方案：App 通过现有上传口令向服务器上报电量与充电状态，服务端存单行表，列表页/播放页渲染电量条。
+- 服务端 `cloud/server.py`：`init_db()` 追加 `device_status(id INTEGER PRIMARY KEY CHECK(id=1), level, charging, updated_at_ms)`（`CREATE TABLE IF NOT EXISTS`，已有库重启自动迁移）；新增 `POST /api/status`（`X-Upload-Token` 校验，`Transfer-Encoding` 拒绝，`read_form()` 读 `level`/`charging`，level 0..100、charging 0/1/2，否则 400；`INSERT OR REPLACE` 写入，stderr 记一行 `battery 87% charging=1`）；新增 `fmt_ago()`、`load_status()`、`battery_html(status)`；`render_list(rows,total,page_no,disk_free,disk_total,session_value,status=None)` 在 header 后、`sub` 前插入电量条，`render_clip(r,session_value,status=None)` 在 sub 后插入；CSS 新增 `.statusbar/.chip/.batt`（低电量 ≤20% 且未充电时红色 `.batt.low` +「电量偏低」，charging 1「充电中」、2「已充满」，无数据「手机电量 暂无数据 / 打开 App 或开始值守后自动上报」）；`do_GET /clips` 与 `/clip/<id>` 传入 `load_status()`；`do_POST` 增加 `/api/status` 分支（不需网页登录，仅上传口令）；`server_version` 1.2。已备份旧版为服务器 `/opt/shuishui/server.py.0.8.1.bak`，scp 部署并 `sudo systemctl restart shuishui-web`（active，healthz ok，DB 表 clips+device_status，旧片段未动）。
+- App `CloudSync.java`：新增 `reportStatus(Context)`（未配置/worker 未启动/已有 pending 时直接返回，合并请求后 notifyAll）、`batteryStatus(Context)`（`registerReceiver(null, ACTION_BATTERY_CHANGED)` 取 `EXTRA_LEVEL/EXTRA_SCALE` 与 `EXTRA_STATUS`：CHARGING→1、FULL→2，异常/取不到时退回 `BatteryManager.getIntProperty(BATTERY_PROPERTY_CAPACITY)`，读不到返回 null）、`postStatus(base, token, c)`（`POST /api/status`，`application/x-www-form-urlencoded` 体 `level=..&charging=..`，`X-Upload-Token`，连接 15s/读取 15s，复用 `Result`）；worker `loop()` 等待条件改为 `QUEUE.isEmpty() && !statusPending`，优先处理一次状态上报（遵守 `wifiOnly(c) && !wifiConnected(c)` 跳过），再做视频上传；状态失败只进诊断日志状态切换（`status failed: …` / `status reported again`），首次成功日志 `status reported`，不设置视频上传的 `lastError`；`saveConfig()` 保存后也调用 `reportStatus`。
+- 触发点：`MainActivity.onResume()` 调 `CloudSync.reportStatus(this)`；`WatchService.startSession()` 调 `CloudSync.init(this)` + `CloudSync.reportStatus(this)` 并记录 `lastStatusAt`；`events.saved` 保存片段后 `CloudSync.reportStatus(...)` 并刷新 `lastStatusAt`；`tick` 每 300000ms 上报一次（`lastStatusAt`）。无需新权限。
+- 版本：Manifest versionCode 10 / versionName 0.9；MainActivity 标题与日志、ClipsActivity 日志/诊断头 0.9。最终 APK `ShuishuiCam.apk`，SHA-256 `91436D97455656D70E1E2F5CD3BF97A90AAC9BE752CD6C1A63A5109E1AC24007`。
+- 验证：本地临时端口+临时数据目录启动 server.py，测试 401（错误口令）、400（101/-1/junk/charging=9）、82%+充电中渲染（`width:82%`、刚刚更新）、15% 低电量红色+播放页渲染、DB 值均通过（临时脚本在 TEMP，已删）。生产部署后用 adb 查手机仍为 0.8.1（用户反馈页面显示「暂无数据」的原因就是 0.8.1 尚未上报，不是服务端问题；此前 adb 设备曾掉线），随即安装 0.9 并打开，logcat 出现 `[Cloud] status reported`；生产库 `device_status` = level 87, charging 1；用网站登录后抓取 `/clips` 与 `/clip/<id>` HTML，均含 `<span class="batt"><i style="width:87%"></i></span>手机电量 87%</span><span class="chip charge">充电中</span><span class="chip muted">刚刚更新</span>`。测试期间云端片段数 6（用户自行新增，未动）。
+- 注意：若以后改上传口令，App 的云同步设置需同步更新否则状态/上传都会 401；网页「N 分钟前更新」按服务器收到上报的时间算；App 不常开且未值守时电量只会停留在上次打开/值守上报的时间。
 
 ## 0.8.1 修复：识猫值守空闲停止不再保存空镜（已真机验证）
 
@@ -107,7 +117,7 @@
 
 ## 代码与构建
 
-- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务（`stopInternal` 决定是否保存：识猫值守空闲停止不保存），CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）、猫识别调度与热切换，CatDetector 封装 TensorFlow Lite 模型，CatInput 做 ARGB/YUV→RGB 预处理，Motion 管画面变化预筛，Trigger 管触发与尾录时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列，Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段；识猫阈值 30/45/60%。
+- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务（`stopInternal` 决定是否保存：识猫值守空闲停止不保存；启动/每 5 分钟/保存后触发电量上报），CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）、猫识别调度与热切换，CatDetector 封装 TensorFlow Lite 模型，CatInput 做 ARGB/YUV→RGB 预处理，Motion 管画面变化预筛，Trigger 管触发与尾录时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列与手机电量上报（`/api/status`），Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段；识猫阈值 30/45/60%。
 - 云相册服务端在 `cloud/`，已部署到用户服务器（细节见 `.local/cloud-credentials.txt`，该文件和 `.local/deploy_key` 都不可提交）。
 - 使用 Windows PowerShell 5.1 即可（本机 PATH 里没有 pwsh 7）。JDK 17、Android 35 平台与构建工具在 `$env:TEMP\ShuishuiCam-Build-v1`；TensorFlow Lite 与模型首次构建自动下载缓存到 `$env:TEMP\ShuishuiCam-Build-v1\cat-detector-deps`（不再需要本机另有文件，联网即可）。
 
@@ -119,7 +129,7 @@ python -B -X utf8 './updates/test_update.py'
 ```
 
 - **保留 `.local/shuishui-test.p12`。** build.ps1 找不到密钥时会自动生成新密钥。不要卸载原应用或清除数据。签名证书 SHA-256 为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。不要分享 .local 文件夹或打进源码包。
-- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.8.1）以及 ClipsActivity 诊断页里的版本文字（0.8.1）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.8.1 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
+- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.9）以及 ClipsActivity 诊断页里的版本文字（0.9）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.9 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
 - checks/run.ps1 同时编译 Diag.java，checks 里的 Context/MediaFormat 桩已补齐对应方法。
 
 ## 无线更新（备用）

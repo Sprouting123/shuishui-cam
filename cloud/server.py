@@ -2,7 +2,8 @@
 """Shuishui cloud album: receive clips from the phone app and view them in a phone browser.
 
 Standard library only (Python 3.8+). Start with:  python3 server.py /opt/shuishui/config.json
-Routes: /login, /clips, /clip/<id>, /video/<id>, POST /api/upload (X-Upload-Token), /healthz.
+Routes: /login, /clips, /clip/<id>, /video/<id>, POST /api/upload (X-Upload-Token),
+POST /api/status (X-Upload-Token, phone battery), /healthz.
 """
 import hashlib
 import hmac
@@ -67,6 +68,11 @@ def init_db():
             duration_ms INTEGER, width INTEGER, height INTEGER,
             has_audio INTEGER NOT NULL DEFAULT 0)""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_clips_time ON clips(clip_time_ms DESC)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS device_status (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            level INTEGER NOT NULL,
+            charging INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL)""")
         conn.commit()
     finally:
         conn.close()
@@ -235,6 +241,55 @@ def fmt_duration(ms):
     return "%d:%02d" % (s // 60, s % 60)
 
 
+def fmt_ago(ms):
+    try:
+        ms = int(ms)
+    except (TypeError, ValueError):
+        return ""
+    delta = max(0, int(time.time() * 1000) - ms)
+    minutes = delta // 60000
+    if minutes < 1:
+        return "刚刚"
+    if minutes < 60:
+        return "%d 分钟前" % minutes
+    hours = minutes // 60
+    if hours < 24:
+        return "%d 小时前" % hours
+    return "%d 天前" % (hours // 24)
+
+
+def load_status():
+    conn = db()
+    try:
+        return conn.execute("SELECT level, charging, updated_at_ms FROM device_status WHERE id=1").fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def battery_html(status):
+    if not status:
+        return ('<div class="statusbar"><span class="chip muted">手机电量 暂无数据</span>'
+                '<span class="chip muted">打开 App 或开始值守后自动上报</span></div>')
+    level = max(0, min(100, int(status["level"])))
+    charging = int(status["charging"] or 0)
+    cls = "batt" + (" low" if level <= 20 and not charging else "")
+    parts = ['<div class="statusbar"><span class="chip"><span class="%s"><i style="width:%d%%"></i></span>'
+             '手机电量 %d%%</span>' % (cls, level, level)]
+    if charging == 1:
+        parts.append('<span class="chip charge">充电中</span>')
+    elif charging == 2:
+        parts.append('<span class="chip charge">已充满</span>')
+    elif level <= 20:
+        parts.append('<span class="chip lowtext">电量偏低</span>')
+    age = fmt_ago(status["updated_at_ms"])
+    if age:
+        parts.append('<span class="chip muted">%s更新</span>' % html.escape(age))
+    parts.append('</div>')
+    return "".join(parts)
+
+
 STYLE = """
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
@@ -270,6 +325,17 @@ button.danger,.btn.danger{color:#a03e32;background:#f8e9e4}
 .actions form{margin:0}
 .path{color:#5b6f6a;font-size:13px;margin:14px 0 10px;text-align:center}
 .more{display:block;text-align:center;color:#176757;padding:14px}
+.statusbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 8px;font-size:13px;color:#5b6f6a}
+.chip{display:inline-flex;align-items:center;gap:6px;background:#fff;border-radius:999px;padding:5px 10px;line-height:1.2}
+.chip.muted{background:transparent;padding:5px 2px;color:#7b8c88}
+.chip.charge{color:#176757;font-weight:600}
+.chip.lowtext{color:#a03e32;font-weight:600}
+.batt{position:relative;display:inline-block;width:24px;height:12px;border:1.5px solid #667c77;border-radius:3px}
+.batt:after{content:"";position:absolute;right:-4px;top:2.5px;width:2px;height:4px;background:#667c77;border-radius:0 1px 1px 0}
+.batt i{position:absolute;left:1.5px;top:1.5px;bottom:1.5px;max-width:calc(100% - 3px);background:#1c8a67;border-radius:1px}
+.batt.low{border-color:#b4553f}
+.batt.low:after{background:#b4553f}
+.batt.low i{background:#b4553f}
 """
 
 
@@ -292,11 +358,12 @@ def render_login(error=""):
     return page("水水的云相册", body)
 
 
-def render_list(rows, total, page_no, disk_free, disk_total, session_value):
+def render_list(rows, total, page_no, disk_free, disk_total, session_value, status=None):
     csrf = html.escape(csrf_for(session_value))
     parts = ['<main><header><h1>水水的片段</h1>'
              '<form method="post" action="/logout"><button class="link" type="submit">退出</button></form>'
              '</header>']
+    parts.append(battery_html(status))
     parts.append('<p class="sub">共 %d 段 · 服务器剩余 %s / %s</p>'
                  % (total, fmt_size(disk_free), fmt_size(disk_total)))
     if not rows:
@@ -337,7 +404,7 @@ def render_list(rows, total, page_no, disk_free, disk_total, session_value):
     return page("水水的片段", "".join(parts))
 
 
-def render_clip(r, session_value):
+def render_clip(r, session_value, status=None):
     bits = []
     d = fmt_duration(r["duration_ms"])
     if d:
@@ -349,7 +416,7 @@ def render_clip(r, session_value):
     cid = html.escape(r["id"])
     body = (
         '<main><div class="top"><a class="btn light" href="/clips">‹ 全部片段</a></div>'
-        '<h1>%s</h1><p class="sub">%s</p>'
+        '<h1>%s</h1><p class="sub">%s</p>%s'
         '<div class="player"><video controls playsinline webkit-playsinline preload="metadata" '
         'src="/video/%s"></video></div>'
         '<div class="actions">'
@@ -359,8 +426,9 @@ def render_clip(r, session_value):
         '<input type="hidden" name="csrf" value="%s">'
         '<button class="danger" type="submit">删除</button></form></div>'
         '<p class="path">%s</p></main>'
-        % (html.escape(fmt_time(r["clip_time_ms"])), html.escape(" · ".join(bits)), cid,
-           cid, cid, html.escape(csrf_for(session_value)), html.escape(r["name"])))
+        % (html.escape(fmt_time(r["clip_time_ms"])), html.escape(" · ".join(bits)),
+           battery_html(status), cid, cid, cid, html.escape(csrf_for(session_value)),
+           html.escape(r["name"])))
     return page("水水 " + fmt_time(r["clip_time_ms"]), body)
 
 
@@ -368,7 +436,7 @@ def render_clip(r, session_value):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "ShuishuiAlbum/1.1"
+    server_version = "ShuishuiAlbum/1.2"
     sys_version = ""
 
     def log_message(self, fmt, *args):
@@ -478,7 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 conn.close()
             usage = shutil.disk_usage(DATA)
-            self.send_body(200, render_list(rows, total, page_no, usage.free, usage.total, self.session_value()),
+            self.send_body(200, render_list(rows, total, page_no, usage.free, usage.total,
+                                            self.session_value(), load_status()),
                            "text/html; charset=utf-8")
         elif path.startswith("/clip/"):
             cid = path[len("/clip/"):]
@@ -490,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
             if not row:
                 self.send_body(404, "没有找到这段视频", "text/plain; charset=utf-8")
                 return
-            self.send_body(200, render_clip(row, self.session_value()), "text/html; charset=utf-8")
+            self.send_body(200, render_clip(row, self.session_value(), load_status()), "text/html; charset=utf-8")
         elif path.startswith("/video/"):
             download = "1" in query.get("download", [])
             self.serve_video(path[len("/video/"):], download)
@@ -587,6 +656,9 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         if path == "/api/upload":
             self.handle_upload()
+            return
+        if path == "/api/status":
+            self.handle_status()
             return
         if path == "/login":
             self.handle_login()
@@ -694,6 +766,36 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("batch delete removed %d of %d requested\n" % (deleted, len(ids)))
         sys.stderr.flush()
         self.redirect("/clips")
+
+    def handle_status(self):
+        token = self.headers.get("X-Upload-Token", "")
+        if not hmac.compare_digest(token, CFG["upload_token"]):
+            self.json_body(401, {"ok": False, "error": "bad upload token"})
+            return
+        if self.headers.get("Transfer-Encoding"):
+            self.json_body(411, {"ok": False, "error": "Content-Length required"})
+            return
+        form = self.read_form()
+        try:
+            level = int(form.get("level", ""))
+            charging = int(form.get("charging", "0") or "0")
+        except (TypeError, ValueError):
+            self.json_body(400, {"ok": False, "error": "bad status"})
+            return
+        if level < 0 or level > 100 or charging not in (0, 1, 2):
+            self.json_body(400, {"ok": False, "error": "bad status"})
+            return
+        updated_ms = int(time.time() * 1000)
+        conn = db()
+        try:
+            conn.execute("INSERT OR REPLACE INTO device_status (id, level, charging, updated_at_ms) "
+                         "VALUES (1, ?, ?, ?)", (level, charging, updated_ms))
+            conn.commit()
+        finally:
+            conn.close()
+        sys.stderr.write("battery %d%% charging=%d\n" % (level, charging))
+        sys.stderr.flush()
+        self.json_body(200, {"ok": True})
 
     def handle_upload(self):
         token = self.headers.get("X-Upload-Token", "")

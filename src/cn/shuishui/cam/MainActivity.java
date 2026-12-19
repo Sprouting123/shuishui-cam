@@ -101,7 +101,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         super.onCreate(state);
         Diag.init(getApplicationContext());
         CloudSync.init(getApplicationContext());
-        Diag.log("Main","open 0.8.1 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
+        Diag.log("Main","open 0.9 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
                 +" device="+Build.MANUFACTURER+" "+Build.MODEL+" hwAccel="
                 +((getApplicationInfo().flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED)!=0));
         LinearLayout root=new LinearLayout(this);
@@ -109,7 +109,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.setBackgroundColor(PAPER);
         root.setPadding(dp(16),dp(6),dp(16),dp(12));
         LinearLayout header=row();
-        header.addView(label("水水碗边相机  0.8.1",19,INK,true),flex(1));
+        header.addView(label("水水碗边相机  0.9",19,INK,true),flex(1));
         album=control("我的片段",TEAL,PALE,() -> {
             if(WatchService.running) WatchService.stop(this,true,true);
             else goAlbum();
@@ -229,6 +229,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         super.onResume();
         if (preview.getHolder().getSurface().isValid()) WatchService.previewAvailable(preview);
         CloudSync.kick(this);
+        CloudSync.reportStatus(this);
         main.removeCallbacks(tick);
         main.post(tick);
     }

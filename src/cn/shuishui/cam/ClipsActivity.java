@@ -94,7 +94,7 @@ public final class ClipsActivity extends Activity {
         super.onCreate(state);
         Diag.init(getApplicationContext());
         CloudSync.init(getApplicationContext());
-        Diag.log("Clips", "open 0.8.1");
+        Diag.log("Clips", "open 0.9");
         setTitle("水水的片段");
         if (getActionBar() != null) getActionBar().hide();
         getWindow().setStatusBarColor(PAPER);
@@ -587,7 +587,7 @@ public final class ClipsActivity extends Activity {
 
     private String diagReport() {
         StringBuilder sb = new StringBuilder();
-        sb.append("水水碗边相机 0.8.1 · Android ").append(Build.VERSION.RELEASE)
+        sb.append("水水碗边相机 0.9 · Android ").append(Build.VERSION.RELEASE)
                 .append(" (API ").append(Build.VERSION.SDK_INT).append(") · ")
                 .append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         sb.append("现在 ").append(date.format(new Date())).append('\n');

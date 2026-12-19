@@ -1,10 +1,13 @@
 package cn.shuishui.cam;
 
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.os.BatteryManager;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -39,6 +42,9 @@ final class CloudSync {
     private static volatile String uploadingName;
     private static volatile int uploadingPercent;
     private static volatile String lastError;
+    private static volatile boolean statusPending;
+    private static volatile boolean statusReportedOnce;
+    private static volatile boolean statusHealthy = true;
 
     private CloudSync() {}
 
@@ -56,8 +62,10 @@ final class CloudSync {
                 .putString(KEY_TOKEN, token == null ? "" : token.trim())
                 .putBoolean(KEY_WIFI, wifiOnly).apply();
         lastError = null;
+        statusHealthy = true;
         synchronized (LOCK) { LOCK.notifyAll(); }
         Diag.log(TAG, "config saved url=" + (url == null ? "" : url.trim()));
+        reportStatus(c);
     }
 
     /** Start the worker (once per process) and queue local clips not uploaded yet. */
@@ -89,6 +97,44 @@ final class CloudSync {
             LOCK.notifyAll();
         }
         Diag.log(TAG, "queued " + file.getName());
+    }
+
+    /** Ask the worker to post this phone's battery level to the cloud album. Cheap and coalesced. */
+    static void reportStatus(Context context) {
+        Context c = context.getApplicationContext();
+        if (!isConfigured(c)) return;
+        synchronized (LOCK) {
+            if (worker == null || statusPending) return;
+            statusPending = true;
+            LOCK.notifyAll();
+        }
+    }
+
+    /** Returns {level 0..100, charging 0/1/2}, or null when the battery cannot be read. */
+    private static int[] batteryStatus(Context c) {
+        int level = -1, charging = 0;
+        try {
+            Intent battery = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (battery != null) {
+                int raw = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                if (raw >= 0 && scale > 0) level = Math.round(raw * 100f / scale);
+                int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                if (status == BatteryManager.BATTERY_STATUS_CHARGING) charging = 1;
+                else if (status == BatteryManager.BATTERY_STATUS_FULL) charging = 2;
+            }
+        } catch (RuntimeException e) {
+            Diag.log(TAG, "battery intent failed: " + e);
+        }
+        if (level < 0) {
+            try {
+                BatteryManager bm = (BatteryManager) c.getSystemService(Context.BATTERY_SERVICE);
+                if (bm != null) level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+            } catch (RuntimeException ignored) {}
+        }
+        if (level < 0) return null;
+        if (level > 100) level = 100;
+        return new int[]{level, charging};
     }
 
     private static boolean contains(ArrayDeque<File> q, File f) {
@@ -192,15 +238,40 @@ final class CloudSync {
     private static void loop() {
         int failures = 0;
         while (true) {
-            File file;
+            File file = null;
+            boolean doStatus = false;
             synchronized (LOCK) {
-                while (QUEUE.isEmpty()) {
+                while (QUEUE.isEmpty() && !statusPending) {
                     try { LOCK.wait(); } catch (InterruptedException e) { return; }
                 }
-                file = QUEUE.peekFirst();
+                if (statusPending) {
+                    statusPending = false;
+                    doStatus = true;
+                } else {
+                    file = QUEUE.peekFirst();
+                }
             }
             Context c = app;
             if (c == null) continue;
+            if (doStatus) {
+                if (isConfigured(c) && (!wifiOnly(c) || wifiConnected(c))) {
+                    Result r = postStatus(serverUrl(c), uploadToken(c), c);
+                    if (r.ok) {
+                        if (!statusReportedOnce) {
+                            statusReportedOnce = true;
+                            Diag.log(TAG, "status reported");
+                        } else if (!statusHealthy) {
+                            Diag.log(TAG, "status reported again");
+                        }
+                        statusHealthy = true;
+                    } else {
+                        if (statusHealthy) Diag.log(TAG, "status failed: " + r.message);
+                        statusHealthy = false;
+                    }
+                }
+                continue;
+            }
+            if (file == null) continue;
             if (!isConfigured(c) || !isClip(file) || isDone(c, file)) {
                 synchronized (LOCK) { QUEUE.remove(file); }
                 continue;
@@ -302,6 +373,44 @@ final class CloudSync {
             if (code == 507) return fail("服务器空间不足（HTTP 507）", false);
             if (code == 413) return fail("文件超过服务器上限（HTTP 413）", true);
             return fail("HTTP " + code, false);
+        } catch (Exception e) {
+            String m = e.getMessage();
+            return fail(e.getClass().getSimpleName() + (m == null || m.isEmpty() ? "" : "：" + m), false);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static Result postStatus(String base, String token, Context c) {
+        HttpURLConnection conn = null;
+        try {
+            int[] b = batteryStatus(c);
+            if (b == null) return fail("读取电量失败", false);
+            URL url = new URL(base.replaceAll("/+$", "") + "/api/status");
+            String proto = url.getProtocol();
+            if (!"http".equals(proto) && !"https".equals(proto))
+                return fail("地址需以 http:// 或 https:// 开头", true);
+            byte[] body = ("level=" + b[0] + "&charging=" + b[1]).getBytes("UTF-8");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(15000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8");
+            conn.setRequestProperty("X-Upload-Token", token);
+            conn.setFixedLengthStreamingMode(body.length);
+            conn.connect();
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(body);
+                out.flush();
+            }
+            int code = conn.getResponseCode();
+            InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String resp = stream == null ? "" : readAll(stream);
+            if (code == 401 || code == 403) return fail("上传口令错误（HTTP " + code + "）", true);
+            if (code == 200) return new Result(true, false, false, "");
+            return fail("HTTP " + code + (resp.isEmpty() ? "" : " " + resp), false);
         } catch (Exception e) {
             String m = e.getMessage();
             return fail(e.getClass().getSimpleName() + (m == null || m.isEmpty() ? "" : "：" + m), false);

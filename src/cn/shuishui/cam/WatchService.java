@@ -49,7 +49,7 @@ public final class WatchService extends Service {
     private final Trigger trigger = new Trigger();
     private CameraPipe pipe;
     private boolean explicitStop, openAlbumWanted, closingLocal;
-    private long opened, lastChecked, lastStorage, lastNotifAt;
+    private long opened, lastChecked, lastStorage, lastNotifAt, lastStatusAt;
     private long lastCatLogAt;
     private float lastCatLogged;
     private boolean catLoggedAbove;
@@ -163,6 +163,9 @@ public final class WatchService extends Service {
         catLoggedAbove = false;
         trigger.reset();
         trigger.threshold = threshold;
+        CloudSync.init(this);
+        CloudSync.reportStatus(this);
+        lastStatusAt = SystemClock.elapsedRealtime();
         createChannel();
         startForegroundCompat("正在打开相机…");
         acquireWakeLock();
@@ -217,6 +220,8 @@ public final class WatchService extends Service {
                     writing = false;
                     Diag.log(TAG, "saved count=" + saved);
                     CloudSync.onClipSaved(WatchService.this, new File(name));
+                    CloudSync.reportStatus(WatchService.this);
+                    lastStatusAt = SystemClock.elapsedRealtime();
                     updateNotification(false);
                 });
             }
@@ -361,6 +366,10 @@ public final class WatchService extends Service {
         @Override public void run() {
             if (closingLocal || pipe == null) return;
             long now = SystemClock.elapsedRealtime();
+            if (now - lastStatusAt >= 300000L) {
+                lastStatusAt = now;
+                CloudSync.reportStatus(WatchService.this);
+            }
             if ((!continuous || !ready) && now - (lastChecked > 0 ? lastChecked : opened) > 15000) {
                 stopInternal(ready ? "无法读取检测画面，请试连续录像。" : "相机未能启动，请重试或切换拍摄模式。",
                         false, false);

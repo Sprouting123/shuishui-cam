@@ -5,9 +5,9 @@
 ## 组成
 
 - `server.py`：单文件 HTTP 服务（默认监听 `0.0.0.0:18080`，可在 `config.json` 改）。
-  - 网页：`/login` 密码登录（PBKDF2 哈希 + HMAC 签名 Cookie，30 天有效）、`/clips` 片段列表（每段带勾选框，可全选本页后 `POST /clips/delete` 批量删除）、`/clip/<id>` 播放页（HTML5 `<video playsinline>`，iPhone Safari 可直接播放）、`/video/<id>` 视频流（支持 HTTP Range，拖动进度条正常）、`?download=1` 下载、单个删除与批量删除（均带 CSRF 校验）。
-  - 接口：`POST /api/upload`（请求头 `X-Upload-Token` 校验上传口令，`Content-Length` 必填，流式写入临时文件后按 SHA-256 去重，解析 MP4 时长/分辨率/是否含音轨），`GET /api/clips`（需登录），`GET /healthz` 健康检查。
-  - 记录格式：`data/shuishui.db`（SQLite），视频文件 `data/videos/<id>.mp4`。磁盘剩余空间不足 512 MB 时拒绝上传（HTTP 507）并显示在页面上。
+  - 网页：`/login` 密码登录（PBKDF2 哈希 + HMAC 签名 Cookie，30 天有效）、`/clips` 片段列表（顶部显示手机电量条：电量百分比、充电中/已充满、N 分钟前更新，≤20% 未充电时标红；每段带勾选框，可全选本页后 `POST /clips/delete` 批量删除）、`/clip/<id>` 播放页（同样显示电量条；HTML5 `<video playsinline>`，iPhone Safari 可直接播放）、`/video/<id>` 视频流（支持 HTTP Range，拖动进度条正常）、`?download=1` 下载、单个删除与批量删除（均带 CSRF 校验）。
+  - 接口：`POST /api/upload`（请求头 `X-Upload-Token` 校验上传口令，`Content-Length` 必填，流式写入临时文件后按 SHA-256 去重，解析 MP4 时长/分辨率/是否含音轨），`POST /api/status`（同样用 `X-Upload-Token` 校验，表单 `level=0..100&charging=0/1/2`，记录手机最新电量与充电状态，供网页显示），`GET /api/clips`（需登录），`GET /healthz` 健康检查。
+  - 记录格式：`data/shuishui.db`（SQLite，含 `clips` 和单行 `device_status` 表；旧库启动时自动建表），视频文件 `data/videos/<id>.mp4`。磁盘剩余空间不足 512 MB 时拒绝上传（HTTP 507）并显示在页面上。
 - `shuishui-web.service`：systemd 单元（`User=admin`，`ProtectSystem=strict`，`ReadWritePaths=/opt/shuishui/data`，`MemoryMax=300M`）。
 
 ## 部署步骤（Ubuntu 22.04 示例，纯 Python 3 即可）
@@ -63,7 +63,7 @@ App（0.5+）在「我的片段」→「云同步」里填写：
 - 上传口令：上面脚本输出的 `upload_token`
 - 仅 Wi-Fi 时上传（默认开）
 
-之后保存的片段会在后台自动上传，启动 App 或回到前台时会自动补传本地尚未上传的片段；同一文件重复上传会被服务器按 SHA-256 去重。
+之后保存的片段会在后台自动上传，启动 App 或回到前台时会自动补传本地尚未上传的片段；同一文件重复上传会被服务器按 SHA-256 去重。App 0.9 起还会在打开 App / 回到前台、开始值守时、值守期间每 5 分钟以及保存片段后上报手机电量与充电状态（同样遵守「仅 Wi-Fi」设置），网页顶部即可看到。
 
 ## 备份
 
