@@ -41,6 +41,7 @@ public final class WatchService extends Service {
     static volatile String notice;
     static volatile long firstFrameAt, tailLeftMs;
     static volatile float threshold = 45f;   // cat confidence percent: 30 sensitive, 45 standard, 60 strict
+    static volatile boolean antibanding50 = true;   // 50 Hz mains anti-flicker (China default)
 
     private static volatile WatchService instance;
     private static volatile SurfaceView previewView;
@@ -86,6 +87,12 @@ public final class WatchService extends Service {
         threshold = t;
         WatchService s = instance;
         if (s != null) s.trigger.threshold = t;
+    }
+
+    static void setAntibanding50(boolean on) {
+        antibanding50 = on;
+        WatchService s = instance;
+        if (s != null && s.pipe != null) s.pipe.setAntibanding50(on);
     }
 
     /** The activity's preview SurfaceView appeared / changed size. */
@@ -232,6 +239,7 @@ public final class WatchService extends Service {
                 });
             }
         }, cont);
+        pipe.setAntibanding50(antibanding50);
         int degrees = 0;
         try {
             WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);

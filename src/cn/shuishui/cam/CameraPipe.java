@@ -62,6 +62,7 @@ final class CameraPipe {
     private byte[] readerRgb;
     private int detectErrors;
     private boolean firstInferLogged;
+    private volatile boolean antibanding50 = true;
     private CameraDevice camera;
     private CameraCaptureSession session;
     private CameraCharacteristics info;
@@ -94,6 +95,15 @@ final class CameraPipe {
         detectHandler = new Handler(detectThread.getLooper());
     }
 
+    /** 50 Hz anti-banding aligns exposure with 50 Hz mains lighting to reduce flicker bands. */
+    void setAntibanding50(boolean on) {
+        if (antibanding50 == on) return;
+        antibanding50 = on;
+        handler.post(() -> {
+            if (session != null && !stopping && !done) restartSession();
+        });
+    }
+
     void prepare(int displayDegrees) {
         handler.post(() -> {
             try {
@@ -109,9 +119,11 @@ final class CameraPipe {
                     motionSize = continuous ? null : pickMotionSize(m);
                     Integer sensor=info.get(CameraCharacteristics.SENSOR_ORIENTATION);
                     rotation=((sensor==null?90:sensor)-displayDegrees+360)%360;
+                    int[] abModes=info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES);
                     Diag.log("Camera","prepare id="+cameraId+" size="+size.getWidth()+"x"+size.getHeight()
                             +" motion="+(motionSize==null?"none":motionSize.getWidth()+"x"+motionSize.getHeight())
-                            +" sensor="+sensor+" rotation="+rotation+" continuous="+continuous);
+                            +" sensor="+sensor+" rotation="+rotation+" continuous="+continuous
+                            +" antibanding="+Arrays.toString(abModes));
                     if (!stopping)events.configurePreview(size.getWidth(),size.getHeight(),rotation);
                     return;
                 }
@@ -329,9 +341,14 @@ final class CameraPipe {
                                     Math.abs(r.getLower()-15)<Math.abs(fps.getLower()-15))) fps=r;
                         }
                         if (fps!=null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,fps);
+                        int ab=chooseAntibanding();
+                        if (ab>=0) b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,ab);
+                        if (antibanding50 && ab!=CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ)
+                            Diag.log("Camera","50Hz antibanding requested but unavailable, using "+antibandingLabel(ab));
                         s.setRepeatingRequest(b.build(),null,handler);
                         Diag.log("Camera","repeating started fps="+(fps==null?"default":fps.toString())
-                                +" preview="+withPreview+" reader="+withReader);
+                                +" preview="+withPreview+" reader="+withReader
+                                +" antibanding="+antibandingLabel(ab));
                         if (withPreview) startAnalyze(); else analyzeRunning=false;
                         if (direct!=null && !directStarted) { directStarted=true; direct.start(); }
                         events.ready();
@@ -480,6 +497,26 @@ final class CameraPipe {
         } finally {
             try { img.close(); } catch (RuntimeException ignored) {}
         }
+    }
+
+    private int chooseAntibanding() {
+        int[] modes = info == null ? null : info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES);
+        boolean has50 = false, hasAuto = false;
+        if (modes != null) for (int m : modes) {
+            if (m == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ) has50 = true;
+            else if (m == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) hasAuto = true;
+        }
+        if (antibanding50 && has50) return CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ;
+        if (hasAuto) return CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO;
+        return -1;
+    }
+
+    private static String antibandingLabel(int mode) {
+        if (mode == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ) return "50Hz";
+        if (mode == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ) return "60Hz";
+        if (mode == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) return "auto";
+        if (mode == CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF) return "off";
+        return "default";
     }
 
     private void startAnalyze() {

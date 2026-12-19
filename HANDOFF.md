@@ -1,6 +1,16 @@
 # 水水碗边相机 · Claude Code 交接
 
-截至 2026-12-19 11:15，当前版本为 0.9（versionCode 10），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、识猫值守、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。识猫值守已完成真机模型加载、亮屏预览与息屏 YUV 两条识别路径核对，以及模拟猫置信度下的「触发 → 录制 → 结束 → 保存 → 上传」端到端验证，并用云相册真实片段离线验证猫识别效果；0.8.1 修复了无猫时点停止仍保存空镜片段的问题；0.9 云相册网页新增手机电量与充电状态显示并已真机上报验证。已部署私有的云相册服务端（用户阿里云轻量服务器）。
+截至 2026-12-19 11:19，当前版本为 0.10（versionCode 11），已在用户手机 Redmi K20 Pro 上通过 USB adb 安装并实测通过：主界面/回放页/播放页显示正常，连续录像、识猫值守、回放、另存到 Download、云同步自动上传、息屏值守、本地与网页端批量删除均成功。识猫值守已完成真机模型加载、亮屏预览与息屏 YUV 两条识别路径核对，以及模拟猫置信度下的「触发 → 录制 → 结束 → 保存 → 上传」端到端验证，并用云相册真实片段离线验证猫识别效果；0.8.1 修复了无猫时点停止仍保存空镜片段的问题；0.9 云相册网页新增手机电量与充电状态显示并已真机上报验证；0.10 新增 50 Hz 防频闪模式（AE antibanding 50Hz）并已真机验证。已部署私有的云相册服务端（用户阿里云轻量服务器）。
+
+## 0.10 新增：50 Hz 防频闪模式（已真机验证）
+
+- 需求：从拍摄源头减少室内灯光频闪造成的水波纹/滚动条带。实现：Camera2 捕获请求设置 `CaptureRequest.CONTROL_AE_ANTIBANDING_MODE = CONTROL_AE_ANTIBANDING_MODE_50HZ`，曝光对齐 50Hz 市电 10ms 周期。该请求同时输出给预览/编码器/（息屏时）YUV reader，因此两种模式与息屏路径均生效；DirectRecorder 连续录像走同一 `makeSession` 请求也生效。
+- `CameraPipe.java`：新增 `volatile boolean antibanding50 = true` 与 `setAntibanding50(boolean)`（变化时 post 到相机线程，若已有 session 则 `restartSession()` 使其立即生效；UI 运行中禁用按钮，正常只在启动前设置）。`prepare()` 日志增加 `antibanding=[...]`（`CONTROL_AE_AVAILABLE_ANTIBANDING_MODES` 原值：0=OFF,1=50HZ,2=60HZ,3=AUTO）；`makeSession()` 新增 `chooseAntibanding()`：开启且支持 50Hz → 50HZ；否则若支持 AUTO → AUTO；否则不设置（default）。request 设置后日志 `repeating started ... antibanding=50Hz/auto/…`；开启但设备不支持 50Hz 时日志「50Hz antibanding requested but unavailable, using ...」。
+- `WatchService.java`：新增 `static volatile boolean antibanding50 = true` 与 `static void setAntibanding50(boolean)`（更新静态值并转发给当前 `pipe`）；`startSession()` 创建 `CameraPipe` 后、`prepare()` 前调用 `pipe.setAntibanding50(antibanding50)`。
+- `MainActivity.java`：新增 `flicker` 按钮与 `flickerOn` 状态，SharedPreferences 键 `antibanding50`（默认 true）；`applyFlicker()` 更新按钮深色/浅色底、文字颜色、无障碍描述并调用 `WatchService.setAntibanding50`；`toggleFlicker()` 在 `WatchService.running` 时忽略，切换后写偏好并日志 `[Main] antibanding50=true/false`；`controls()` 运行期间禁用按钮并降透明度。选项行改为 4 个 `compact()` 按钮（14sp、单行、padding 6dp）：`标准 ▾`(0.75)、`50Hz 防频闪`(1.35)、`调暗屏幕`(0.95)、`手动留片`(0.95)，第一版 4 按钮用 15sp 时「调暗屏幕/手动留片」换行，已修正并截图确认。
+- 版本：Manifest versionCode 11 / versionName 0.10；MainActivity 标题/日志、ClipsActivity 日志/诊断头 0.10。最终 APK SHA-256 `AD9AB974DDE7FDF0ECA99010BCB2D5008E9975CF8FD645C78D2962EDBCDA0B87`。
+- 真机验证（2026-12-19 11:16–11:18）：设备相机 `antibanding=[0, 1, 2, 3]`；默认开启时点击开始值守日志 `repeating started fps=[8, 30] preview=true reader=false antibanding=50Hz`；截图确认 4 个选项按钮单行显示，50Hz 防频闪为深色选中；点击关闭后日志 `[Main] antibanding50=false`、按钮变浅色，开始值守日志 `antibanding=auto`；运行中点击开关无 `[Main] antibanding50` 日志（按钮禁用生效）；重新开启（`antibanding50=true`）后开始值守日志恢复 `antibanding=50Hz`；两次空闲停止均 `stop save=false`、无新片段，本地片段数保持 6。测试中 adb 短暂掉线一次（MIUI 息屏/锁屏断开），重新执行即可。
+- 说明：50Hz 抗闪烁只对市电频率光源（国内 50Hz LED/日光灯）造成的亮度起伏有效，高频 PWM 调光或水面反光本身变化无法靠 AE antibanding 消除；默认开启可在主界面按钮关闭。
 
 ## 0.9 新增：网页显示手机电量（已真机与线上验证）
 
@@ -117,7 +127,7 @@
 
 ## 代码与构建
 
-- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务（`stopInternal` 决定是否保存：识猫值守空闲停止不保存；启动/每 5 分钟/保存后触发电量上报），CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）、猫识别调度与热切换，CatDetector 封装 TensorFlow Lite 模型，CatInput 做 ARGB/YUV→RGB 预处理，Motion 管画面变化预筛，Trigger 管触发与尾录时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列与手机电量上报（`/api/status`），Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段；识猫阈值 30/45/60%。
+- `src/cn/shuishui/cam/`：MainActivity 只管界面和预览 SurfaceView，WatchService 是承载相机/预录/触发/保存/通知的前台服务（`stopInternal` 决定是否保存：识猫值守空闲停止不保存；启动/每 5 分钟/保存后触发电量上报），CameraPipe 管 Camera2 输出会话（预览 + PixelCopy 或 YUV ImageReader 检测）、猫识别调度、50Hz 防频闪（AE antibanding 50Hz，默认开）与热切换，CatDetector 封装 TensorFlow Lite 模型，CatInput 做 ARGB/YUV→RGB 预处理，Motion 管画面变化预筛，Trigger 管触发与尾录时序，ClipRecorder 与 Avc 管预录，AacCapture 管麦克风采集与 AAC 编码，DirectRecorder 管连续录像，ClipFiles 管创建和发布，ClipsActivity 管回放、另存、诊断和云同步设置页，CloudSync 管后台上传队列与手机电量上报（`/api/status`），Diag 管本地诊断日志。默认 720p 上限，约 12 秒预录、15 秒尾录、持续活动约 2 分钟分段；识猫阈值 30/45/60%。
 - 云相册服务端在 `cloud/`，已部署到用户服务器（细节见 `.local/cloud-credentials.txt`，该文件和 `.local/deploy_key` 都不可提交）。
 - 使用 Windows PowerShell 5.1 即可（本机 PATH 里没有 pwsh 7）。JDK 17、Android 35 平台与构建工具在 `$env:TEMP\ShuishuiCam-Build-v1`；TensorFlow Lite 与模型首次构建自动下载缓存到 `$env:TEMP\ShuishuiCam-Build-v1\cat-detector-deps`（不再需要本机另有文件，联网即可）。
 
@@ -129,7 +139,7 @@ python -B -X utf8 './updates/test_update.py'
 ```
 
 - **保留 `.local/shuishui-test.p12`。** build.ps1 找不到密钥时会自动生成新密钥。不要卸载原应用或清除数据。签名证书 SHA-256 为 `4c7e0d7d2872c21d57319d0d2a3f0da51bdebfce6678ae02f73d9941178f2f86`。不要分享 .local 文件夹或打进源码包。
-- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.9）以及 ClipsActivity 诊断页里的版本文字（0.9）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.9 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
+- 下一版同步更新 AndroidManifest.xml 的 versionCode、versionName、MainActivity 中写死的标题（0.10）以及 ClipsActivity 诊断页里的版本文字（0.10）。构建产物为根目录 ShuishuiCam.apk。ShuishuiCam-source.zip 是 0.10 最终版快照，不会随构建自动刷新。根目录另有 README.md、「摆位与试拍.html」和 `cloud/`（云相册服务端，部署方法见 `cloud/README.md`）。
 - checks/run.ps1 同时编译 Diag.java，checks 里的 Context/MediaFormat 桩已补齐对应方法。
 
 ## 无线更新（备用）

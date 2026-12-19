@@ -30,9 +30,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final Handler main=new Handler(Looper.getMainLooper());
     private SurfaceView preview;
     private FrameLayout panel;
-    private TextView status, detail, startBtn, manual, light, intro, album, sensitivity, numeric;
+    private TextView status, detail, startBtn, manual, light, intro, album, sensitivity, numeric, flicker;
     private TextView watchMode,fullMode;
-    private boolean continuous, dimmed;
+    private boolean continuous, dimmed, flickerOn;
     private int videoWidth=9, videoHeight=16, setting;
     private static void display(TextView view,String s) {
         if (!s.contentEquals(view.getText())) view.setText(s);
@@ -64,6 +64,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private LinearLayout.LayoutParams flex(float w) {
         return new LinearLayout.LayoutParams(0,WRAP,w);
     }
+    private TextView compact(TextView t) {
+        t.setTextSize(14);
+        t.setSingleLine(true);
+        t.setPadding(dp(6),dp(6),dp(6),dp(6));
+        return t;
+    }
     private void controls() {
         boolean active=WatchService.running, busy=WatchService.closing;
         boolean idle=!active, run=WatchService.ready&&!busy;
@@ -71,6 +77,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         manual.setEnabled(run&&!continuous);manual.setAlpha(run&&!continuous?1:.45f);
         sensitivity.setEnabled(!continuous&&!busy);sensitivity.setAlpha(continuous?.45f:1);
         light.setEnabled(run);light.setAlpha(run?1:.45f);
+        flicker.setEnabled(idle);flicker.setAlpha(idle?1f:.55f);
         startBtn.setEnabled(!busy);
         album.setEnabled(!busy);
         String busyText=WatchService.closingSaves?"正在保存…":"正在停止…";
@@ -97,11 +104,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         sensitivity.setContentDescription("切换猫识别灵敏度，当前"+SPECS[setting]);
         WatchService.setThreshold(THRESHOLDS[setting]);
     }
+    private void applyFlicker() {
+        flicker.setText("50Hz 防频闪");
+        flicker.setTextColor(flickerOn?WHITE:INK);
+        flicker.setBackground(new RippleDrawable(ColorStateList.valueOf(0x3091bead),
+                back(flickerOn?INK:PALE,15),null));
+        flicker.setContentDescription("50Hz 防频闪，当前"+(flickerOn?"已开启":"已关闭"));
+        WatchService.setAntibanding50(flickerOn);
+    }
+    private void toggleFlicker() {
+        if (WatchService.running) return;
+        flickerOn=!flickerOn;
+        getPreferences(0).edit().putBoolean("antibanding50",flickerOn).apply();
+        applyFlicker();
+        Diag.log("Main","antibanding50="+flickerOn);
+    }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         Diag.init(getApplicationContext());
         CloudSync.init(getApplicationContext());
-        Diag.log("Main","open 0.9 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
+        Diag.log("Main","open 0.10 android="+Build.VERSION.RELEASE+" api="+Build.VERSION.SDK_INT
                 +" device="+Build.MANUFACTURER+" "+Build.MODEL+" hwAccel="
                 +((getApplicationInfo().flags & ApplicationInfo.FLAG_HARDWARE_ACCELERATED)!=0));
         LinearLayout root=new LinearLayout(this);
@@ -109,7 +131,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         root.setBackgroundColor(PAPER);
         root.setPadding(dp(16),dp(6),dp(16),dp(12));
         LinearLayout header=row();
-        header.addView(label("水水碗边相机  0.9",19,INK,true),flex(1));
+        header.addView(label("水水碗边相机  0.10",19,INK,true),flex(1));
         album=control("我的片段",TEAL,PALE,() -> {
             if(WatchService.running) WatchService.stop(this,true,true);
             else goAlbum();
@@ -144,7 +166,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         detail=label("",13,SUB,false); detail.setGravity(Gravity.CENTER_VERTICAL);
         detail.setMinLines(2);detail.setPadding(0,dp(5),0,dp(5));root.addView(detail);
         LinearLayout opts=row();
-        sensitivity=control("",INK,PALE,this::changeSensitivity);
+        sensitivity=compact(control("",INK,PALE,this::changeSensitivity));
         android.content.SharedPreferences prefs=getPreferences(0);
         setting=prefs.getInt("sensitivity",1);
         if(!prefs.getBoolean("cat_sensitivity_v1",false)){
@@ -154,16 +176,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if(setting<0||setting>2)setting=1;
         setThreshold();
-        opts.addView(sensitivity,flex(1));
+        opts.addView(sensitivity,flex(0.75f));
         opts.addView(new View(this),dp(8),1);
-        light=control("调暗屏幕",INK,PALE,()->dim(!dimmed));
-        opts.addView(light,flex(1.2f));
+        flickerOn=prefs.getBoolean("antibanding50",true);
+        flicker=compact(control("50Hz 防频闪",INK,PALE,this::toggleFlicker));
+        applyFlicker();
+        opts.addView(flicker,flex(1.35f));
         opts.addView(new View(this),dp(8),1);
-        manual=control("手动留片",INK,PALE,()->{
+        light=compact(control("调暗屏幕",INK,PALE,()->dim(!dimmed)));
+        opts.addView(light,flex(0.95f));
+        opts.addView(new View(this),dp(8),1);
+        manual=compact(control("手动留片",INK,PALE,()->{
             Diag.log("Main","manual tap ready="+WatchService.ready);
             if (WatchService.ready && !continuous) WatchService.manual(MainActivity.this);
-        });
-        opts.addView(manual,flex(1.2f));root.addView(opts);
+        }));
+        opts.addView(manual,flex(0.95f));root.addView(opts);
         root.addView(new View(this),1,dp(9));
         startBtn=control("开始值守",WHITE,TEAL,()->{
             if(WatchService.running) WatchService.stop(MainActivity.this,true,false);
